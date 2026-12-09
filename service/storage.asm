@@ -56,7 +56,7 @@ DISCOVER_SLOT_FIRST       = 4
 DISCOVER_SLOT_END         = 32
 
 PORT_CAPACITY             = ipc.PORT_MAX_CQ         // 64
-IO_BOUNCE_BYTES           = 1048576                 // 1 MiB reusable DMA bounce pool
+IO_BOUNCE_BYTES           = 131072                  // 128 KiB (32 pages <= 61-desc VirtIO-Blk SG limit & NVMe MDTS)
 DEFAULT_BLOCK_BYTES       = 4096
 DEFAULT_BLOCK_SHIFT       = 12
 DEFAULT_METADATA_BYTES    = 16384
