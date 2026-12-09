@@ -1,0 +1,2800 @@
+// user/gfs/service/storage_server.hydro — Platform-Agnostic GFS v1 Storage Protocol v1 Server Engine
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/gfs/service/storage_server.hydro -o user/gfs/service/storage_server.asm
+// Plain English inside and out. Zero C-isms. Zero arbitrary limits. Dual-arch sysv_x64 + aapcs64.
+
+import "user/gfs/core/format.hydro" as format
+import "user/gfs/core/crypto.asm" as crypto
+import "user/gfs/core/storage_io.asm" as storage_io
+import "user/gfs/core/tree.hydro" as tree
+import "user/gfs/core/volume.hydro" as volume
+import "user/gfs/protocol/storage_protocol.hydro" as protocol
+import "user/gfs/protocol/client.hydro" as client
+import "user/gfs/shim/shim_sdk.hydro" as shim_sdk
+
+// ============================================================================
+// Constants & Action Flags
+// ============================================================================
+
+const INITIAL_ARRAY_CAPACITY: u64 = 16
+const STACK_NAME_SCRATCH_BYTES: u64 = 512
+
+// Structured action flags returned by handle_request for storage.asm to execute
+// Groudon kernel handle operations without embedding syscalls inside Hydro.
+export const ACTION_NONE: u32              = 0
+export const ACTION_DERIVE_CHANNEL: u32    = 1 << 0
+export const ACTION_REGISTER_SLAB: u32     = 1 << 1
+export const ACTION_UNREGISTER_SLAB: u32   = 1 << 2
+export const ACTION_MAP_AS_MEMORY_VMO: u32 = 1 << 3
+export const ACTION_SHUTDOWN: u32          = 1 << 4
+
+// TransferReply.flags bits
+export const TRANSFER_FLAG_MEDIA_DURABLE: u32 = 1 << 0
+export const TRANSFER_FLAG_END_OF_FILE: u32   = 1 << 1
+
+// OPERATION_SNAPSHOT_CONTROL auxiliary sub-operations
+export const SNAPSHOT_OP_CREATE: u32 = 1
+export const SNAPSHOT_OP_DELETE: u32 = 2
+
+// Default full session rights mask for writable root mounts
+export const DEFAULT_ROOT_RIGHTS_RW: u32 =
+    shim_sdk.RIGHT_READ
+    | shim_sdk.RIGHT_WRITE
+    | shim_sdk.RIGHT_MAP
+    | shim_sdk.RIGHT_INSPECT
+    | shim_sdk.RIGHT_CONTROL
+    | shim_sdk.RIGHT_ENUMERATE
+    | shim_sdk.RIGHT_FLUSH
+
+export const DEFAULT_ROOT_RIGHTS_RO: u32 =
+    shim_sdk.RIGHT_READ
+    | shim_sdk.RIGHT_MAP
+    | shim_sdk.RIGHT_INSPECT
+    | shim_sdk.RIGHT_ENUMERATE
+
+// ============================================================================
+// Frozen Wire & Server State Structures (layout=c, Exact Size Proofs)
+// ============================================================================
+
+export struct SetFileSizeRequest
+    new_size_bytes: u64
+end
+const assert(sizeof(SetFileSizeRequest) == 8)
+
+export struct ReadDirectoryEntryNameRequest
+    entry_cookie: u64
+    byte_offset:  u64
+    byte_count:   u64
+    output_slab:  protocol.NameSpan
+end
+const assert(sizeof(ReadDirectoryEntryNameRequest) == 48)
+
+export struct AttributeGetRequest
+    name:        protocol.NameSpan
+    output_slab: protocol.NameSpan
+end
+const assert(sizeof(AttributeGetRequest) == 48)
+
+export struct AttributeSetRequest
+    name:  protocol.NameSpan
+    value: protocol.NameSpan
+end
+const assert(sizeof(AttributeSetRequest) == 48)
+
+export struct VerifyIntegrityReply
+    checked_pages:   u64
+    checked_objects: u64
+end
+const assert(sizeof(VerifyIntegrityReply) == 16)
+
+// Registered VmObj transfer slab entry tracked in each ClientSession's growable table.
+export struct SlabEntry
+    slab_id:     u32
+    active:      u32
+    vmo_handle:  u64
+    mapped_ptr:  *u8
+    byte_length: u64
+end
+const assert(sizeof(SlabEntry) == 32)
+
+// Isolated per-client session permanently confined to (root_object_id, rights_ceiling).
+export struct ClientSession
+    session_id:            u64
+    channel_handle:        u64
+    root_object_id:        u64
+    active_transaction_id: u64
+    slabs:                 *SlabEntry
+    slab_count:            u64
+    slab_capacity:         u64
+    rights_ceiling:        u32
+    next_slab_id:          u32
+    active:                u32
+    reserved:              u32
+end
+const assert(sizeof(ClientSession) == 72)
+
+// Input/output request dispatch descriptor (stays within 6-register portable ABI).
+export struct RequestContext
+    session_id:      u64
+    request_buffer:  *const u8
+    request_bytes:   u32
+    reserved0:       u32
+    incoming_handle: u64
+    reply_buffer:    *u8
+    reply_capacity:  u32
+    out_reply_bytes: u32
+end
+const assert(sizeof(RequestContext) == 48)
+
+// Structured kernel-handle action descriptor returned to storage.asm.
+export struct DispatchAction
+    flags:                  u32
+    slab_id:                u32
+    derived_session_id:     u64
+    derived_channel_handle: u64
+    slab_vmo_handle:        u64
+    mapped_ptr:             *u8
+    target_object_id:       u64
+    byte_count:             u64
+end
+const assert(sizeof(DispatchAction) == 56)
+
+// Top-level Storage Protocol v1 server state (zero fixed session/slab walls).
+export struct StorageServer
+    volume:              volume.VolumeState
+    volume_capabilities: u64
+    sessions:            *ClientSession
+    session_count:       u64
+    session_capacity:    u64
+    next_session_id:     u64
+    unmounted:           u32
+    reserved:            u32
+end
+const assert(sizeof(StorageServer) == 1792)
+
+// Internal helper binding live object-tree CoW allocation hooks for timestamp updates.
+extern "asm" function bind_server_object_tree_hooks(
+    vol: *volume.VolumeState,
+    out_hooks: *storage_io.BlockAllocationHooks
+) = "bind_server_object_tree_hooks"
+
+asm [=[
+contract bind_server_object_tree_hooks
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.t0, flags
+    stack_max 0
+    stack_net 0
+end
+]=]
+
+region text
+
+    asm [=[
+align 4
+bind_server_object_tree_hooks:
+    do
+        let vol @ abi.arg0, hooks @ abi.arg1, fn_ptr @ abi.t0
+        if hooks == 0 then
+            ret
+        end
+        mem64[hooks + storage_io.BlockAllocationHooks.context] = vol
+        addr @fn_ptr, volume.volume_alloc_object_tree_blocks
+        mem64[hooks + storage_io.BlockAllocationHooks.allocate_blocks_fn] = fn_ptr
+        addr @fn_ptr, volume.volume_retire_object_tree_blocks
+        mem64[hooks + storage_io.BlockAllocationHooks.retire_blocks_fn] = fn_ptr
+        fn_ptr = 0
+        mem64[hooks + storage_io.BlockAllocationHooks.reserved] = fn_ptr
+        ret
+    end
+]=]
+
+    // ========================================================================
+    // Internal Capability, Framing & Confinement Helpers
+    // ========================================================================
+
+    function compute_volume_capabilities(vol: *const volume.VolumeState): u64
+        local caps: u64 =
+            protocol.CAPABILITY_ATOMIC_RENAME
+            | protocol.CAPABILITY_ATOMIC_TRANSACTION
+            | protocol.CAPABILITY_DURABLE_FLUSH
+            | protocol.CAPABILITY_SPARSE_FILES
+            | protocol.CAPABILITY_ATTRIBUTES
+            | protocol.CAPABILITY_CLONE_RANGE
+            | protocol.CAPABILITY_SNAPSHOTS
+            | protocol.CAPABILITY_DATA_CHECKSUMS
+            | protocol.CAPABILITY_DIRECT_MEMORY_MAP
+            | protocol.CAPABILITY_RECURSIVE_DIRECTORY_STATISTICS
+            | protocol.CAPABILITY_COMPRESSION
+
+        if vol.read_only == 0 and (vol.superblock.flags & format.VOLUME_FLAG_READ_ONLY) == 0 then
+            caps = caps | protocol.CAPABILITY_WRITABLE
+        end
+        return caps
+    end
+
+    function build_volume_info(server: *const StorageServer, session: *const ClientSession, out_info: *protocol.VolumeInfo)
+        crypto.zero_bytes(out_info as *u8, sizeof(protocol.VolumeInfo) as u64)
+        local blk_bytes: u64 = server.volume.superblock.block_bytes as u64
+        out_info.protocol_version = protocol.PROTOCOL_VERSION
+        out_info.profile_tier = 3
+        out_info.case_policy = protocol.CASE_SENSITIVE
+        out_info.capabilities = server.volume_capabilities
+        out_info.max_file_bytes = 0xFFFF_FFFF_FFFF_FFFF
+        out_info.max_name_bytes = 0xFFFF_FFFF_FFFF_FFFF
+        out_info.total_bytes = server.volume.superblock.total_blocks * blk_bytes
+        out_info.free_bytes = server.volume.allocator.free_blocks * blk_bytes
+        out_info.timestamp_granularity_nanoseconds = 1
+        out_info.forbidden_ascii_mask[0] = 0
+        out_info.forbidden_ascii_mask[1] = 0
+        crypto.copy_bytes(&out_info.volume_identifier[0], &server.volume.superblock.volume_identifier[0], 16)
+        out_info.preferred_block_bytes = server.volume.superblock.block_bytes
+        if session ~= nil then
+            out_info.active_rights = session.rights_ceiling
+        else
+            out_info.active_rights = 0
+        end
+        out_info.format_name_bytes = 3
+        out_info.unicode_normalization = 0
+    end
+
+    function find_session_mut(server: *StorageServer, session_id: u64): *ClientSession
+        if server == nil or session_id == 0 or server.sessions == nil then
+            return nil
+        end
+        local idx: u64 = 0
+        while idx < server.session_count do
+            local sess: *ClientSession = &server.sessions[idx]
+            if sess.active ~= 0 and sess.session_id == session_id then
+                return sess
+            end
+            idx += 1
+        end
+        return nil
+    end
+
+    function find_slab_mut(session: *ClientSession, slab_id: u32): *SlabEntry
+        if session == nil or slab_id == 0 or session.slabs == nil then
+            return nil
+        end
+        local idx: u64 = 0
+        while idx < session.slab_count do
+            local entry: *SlabEntry = &session.slabs[idx]
+            if entry.active ~= 0 and entry.slab_id == slab_id then
+                return entry
+            end
+            idx += 1
+        end
+        return nil
+    end
+
+    function write_simple_reply(
+        ctx: *RequestContext,
+        req_header: *const protocol.MessageHeader,
+        status: i32,
+        payload_bytes: u32,
+        auxiliary: u32,
+        extra_flags: u16
+    )
+        local hdr_sz: u32 = sizeof(protocol.MessageHeader) as u32
+        if ctx.reply_buffer == nil or ctx.reply_capacity < hdr_sz then
+            ctx.out_reply_bytes = 0
+            return
+        end
+        local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+        shim_sdk.write_reply_header(reply_hdr, req_header, status, payload_bytes, auxiliary)
+        reply_hdr.flags = reply_hdr.flags | extra_flags
+        ctx.out_reply_bytes = hdr_sz + payload_bytes
+    end
+
+    // Strictly iterative ancestor walk proving object_id lies within root_object_id.
+    // Returns STATUS_OK if inside, STATUS_NOT_FOUND if object does not exist, STATUS_ACCESS_DENIED if outside.
+    function verify_object_in_subtree(
+        vol: *volume.VolumeState,
+        object_id: u64,
+        root_object_id: u64
+    ): i32
+        if object_id == format.INVALID_OBJECT_ID or root_object_id == format.INVALID_OBJECT_ID then
+            return format.STATUS_INVALID
+        end
+
+        // Always confirm target object exists first.
+        local rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(vol, object_id, &rec)
+        if rd_st ~= format.STATUS_OK then
+            return rd_st
+        end
+
+        if object_id == root_object_id or root_object_id == format.ROOT_DIRECTORY_ID then
+            return format.STATUS_OK
+        end
+
+        local cur_id: u64 = rec.object.parent_object_id
+        while true do
+            if cur_id == root_object_id then
+                return format.STATUS_OK
+            end
+            if cur_id == format.INVALID_OBJECT_ID or cur_id == format.ROOT_DIRECTORY_ID then
+                return format.STATUS_ACCESS_DENIED
+            end
+            local anc: format.DirectoryRecord
+            local anc_st: i32 = volume.get_object_record(vol, cur_id, &anc)
+            if anc_st ~= format.STATUS_OK then
+                return format.STATUS_ACCESS_DENIED
+            end
+            if anc.object.parent_object_id == cur_id then
+                return format.STATUS_ACCESS_DENIED
+            end
+            cur_id = anc.object.parent_object_id
+        end
+        return format.STATUS_ACCESS_DENIED
+    end
+
+    // Resolves caller object_id (0 => session.root_object_id) and proves strict subtree confinement.
+    function resolve_confined_object(
+        server: *StorageServer,
+        session: *const ClientSession,
+        raw_object_id: u64
+    ): (i32, u64)
+        local target_id: u64 = raw_object_id
+        if target_id == 0 then
+            target_id = session.root_object_id
+        end
+        local st: i32 = verify_object_in_subtree(&server.volume, target_id, session.root_object_id)
+        if st ~= format.STATUS_OK then
+            return st, 0
+        end
+        return format.STATUS_OK, target_id
+    end
+
+    // Resolves a NameSpan from either inline payload tail or a registered VmObj slab.
+    function resolve_name_span_bytes(
+        session: *ClientSession,
+        span: *const protocol.NameSpan,
+        inline_base: *const u8,
+        inline_len: u64,
+        allow_empty: bool,
+        out_span: *client.ByteSpan
+    ): i32
+        out_span.data = nil
+        out_span.byte_count = 0
+        if span.byte_count == 0 then
+            if allow_empty then
+                return format.STATUS_OK
+            end
+            return format.STATUS_INVALID
+        end
+
+        if span.slab_id == 0 then
+            if inline_base == nil then
+                return format.STATUS_INVALID
+            end
+            if span.slab_offset > inline_len or span.byte_count > inline_len - span.slab_offset then
+                return format.STATUS_OUT_OF_RANGE
+            end
+            out_span.data = ((inline_base as usize) + (span.slab_offset as usize)) as *const u8
+            out_span.byte_count = span.byte_count
+            return format.STATUS_OK
+        end
+
+        local slab: *SlabEntry = find_slab_mut(session, span.slab_id)
+        if slab == nil or slab.mapped_ptr == nil then
+            return format.STATUS_NOT_FOUND
+        end
+        if span.slab_offset > slab.byte_length or span.byte_count > slab.byte_length - span.slab_offset then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        out_span.data = ((slab.mapped_ptr as usize) + (span.slab_offset as usize)) as *const u8
+        out_span.byte_count = span.byte_count
+        return format.STATUS_OK
+    end
+
+    function resolve_slab_writable(
+        session: *ClientSession,
+        slab_id: u32,
+        slab_offset: u64,
+        byte_count: u64
+    ): (i32, *u8)
+        local slab: *SlabEntry = find_slab_mut(session, slab_id)
+        if slab == nil or slab.mapped_ptr == nil then
+            return format.STATUS_NOT_FOUND, nil
+        end
+        if slab_offset > slab.byte_length or byte_count > slab.byte_length - slab_offset then
+            return format.STATUS_OUT_OF_RANGE, nil
+        end
+        local ptr: *u8 = ((slab.mapped_ptr as usize) + (slab_offset as usize)) as *u8
+        return format.STATUS_OK, ptr
+    end
+
+    function check_transaction_owner(session: *const ClientSession, tx_id: u64): i32
+        if tx_id == 0 then
+            return format.STATUS_OK
+        end
+        if session.active_transaction_id == 0 then
+            return format.STATUS_NOT_FOUND
+        end
+        if session.active_transaction_id ~= tx_id then
+            return format.STATUS_ACCESS_DENIED
+        end
+        return format.STATUS_OK
+    end
+
+    function fill_object_info(
+        server: *const StorageServer,
+        session: *const ClientSession,
+        object_id: u64,
+        rec: *const format.DirectoryRecord,
+        requested_rights: u32,
+        out_info: *protocol.ObjectInfo
+    )
+        crypto.zero_bytes(out_info as *u8, sizeof(protocol.ObjectInfo) as u64)
+        out_info.object_id = object_id
+        if object_id == session.root_object_id then
+            out_info.parent_object_id = 0
+        else
+            out_info.parent_object_id = rec.object.parent_object_id
+        end
+
+        out_info.size_bytes = rec.object.size_bytes
+        out_info.allocated_bytes = rec.object.allocated_bytes
+        out_info.content_version = rec.object.content_version
+        out_info.modified_nanoseconds = rec.object.modified_nanoseconds
+        out_info.created_nanoseconds = rec.object.created_nanoseconds
+
+        if rec.object.kind == format.OBJECT_KIND_DIRECTORY then
+            out_info.size_bytes = 0
+            out_info.direct_child_count = rec.statistics.direct_child_count
+            out_info.descendant_files = rec.statistics.descendant_files
+            out_info.descendant_directories = rec.statistics.descendant_directories
+            out_info.subtree_logical_bytes = rec.statistics.logical_bytes
+            out_info.subtree_physical_bytes = rec.statistics.physical_bytes
+            out_info.subtree_quota_bytes = rec.statistics.subtree_quota_bytes
+        end
+
+        out_info.link_count = 1
+        out_info.attribute_count = rec.object.attribute_count
+        out_info.kind = rec.object.kind
+
+        local info_flags: u16 = 0
+        if (rec.object.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+            info_flags = info_flags | protocol.OBJECT_INFO_FLAG_READ_ONLY
+        end
+        if rec.object.attribute_count > 0 then
+            info_flags = info_flags | protocol.OBJECT_INFO_FLAG_HAS_ATTRIBUTES
+        end
+        if (rec.object.flags & (format.OBJECT_FLAG_COMPRESS_LZ4 | format.OBJECT_FLAG_COMPRESS_ZSTD)) ~= 0 then
+            info_flags = info_flags | protocol.OBJECT_INFO_FLAG_COMPRESSED
+        end
+        if (rec.object.flags & format.OBJECT_FLAG_ENCRYPTED) ~= 0 then
+            info_flags = info_flags | protocol.OBJECT_INFO_FLAG_ENCRYPTED
+        end
+        out_info.flags = info_flags
+
+        local eff_rights: u32 = session.rights_ceiling
+        if requested_rights ~= 0 then
+            eff_rights = shim_sdk.attenuate_rights(eff_rights, requested_rights)
+        end
+        if (rec.object.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 or server.volume.read_only ~= 0 then
+            eff_rights = eff_rights & (0xFFFF_FFFF ^ shim_sdk.RIGHT_WRITE)
+        end
+        out_info.effective_rights = eff_rights
+    end
+
+    function update_object_timestamps(
+        server: *StorageServer,
+        object_id: u64,
+        update_modified: bool,
+        modified_ns: i64,
+        update_created: bool,
+        created_ns: i64
+    ): i32
+        local rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, object_id, &rec)
+        if rd_st ~= format.STATUS_OK then
+            return rd_st
+        end
+        if (rec.object.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+            return format.STATUS_ACCESS_DENIED
+        end
+        if update_modified then
+            rec.object.modified_nanoseconds = modified_ns
+            if rec.object.kind == format.OBJECT_KIND_DIRECTORY and modified_ns > rec.statistics.latest_modified_nanoseconds then
+                rec.statistics.latest_modified_nanoseconds = modified_ns
+            end
+        end
+        if update_created then
+            rec.object.created_nanoseconds = created_ns
+        end
+        rec.object.modified_generation = server.volume.allocator.current_generation
+        rec.object.content_version += 1
+
+        local hooks: storage_io.BlockAllocationHooks
+        bind_server_object_tree_hooks(&server.volume, &hooks)
+        local tctx: tree.TreeContext
+        tctx.backend = server.volume.backend
+        tctx.allocator = &hooks
+        tctx.tree_identifier = format.ROOT_SUBVOLUME_ID
+        tctx.generation = server.volume.allocator.current_generation
+        tctx.block_bytes = server.volume.superblock.block_bytes
+        tctx.metadata_page_bytes = server.volume.superblock.metadata_page_bytes
+        tctx.blocks_per_page = server.volume.blocks_per_page
+        tctx.reserved = 0
+
+        local key: format.TreeKey
+        key.primary_key = object_id
+        key.secondary_key = 0
+        key.collision_sequence = 0
+        key.record_kind = format.RECORD_OBJECT
+        key.flags = 0
+        key.reserved = 0
+
+        local rec_bytes: u64 = sizeof(format.ObjectRecord) as u64
+        if rec.object.kind == format.OBJECT_KIND_DIRECTORY then
+            rec_bytes = sizeof(format.DirectoryRecord) as u64
+        end
+        local put_st: i32 = tree.put_record(&tctx, &server.volume.root_subvolume.root_tree, &key, &rec as *const u8, rec_bytes)
+        if put_st == format.STATUS_OK then
+            server.volume.dirty = 1
+        end
+        return put_st
+    end
+
+    // ========================================================================
+    // Server Lifecycle & Dynamic Growable Session / Slab Management
+    // ========================================================================
+
+    export function init_server(server: *StorageServer, backend: *storage_io.StorageBackend): i32
+        if server == nil or backend == nil then
+            return format.STATUS_INVALID
+        end
+        crypto.zero_bytes(server as *u8, sizeof(StorageServer) as u64)
+        server.volume.backend = backend
+        server.next_session_id = 1
+        server.unmounted = 0
+        return format.STATUS_OK
+    end
+
+    export function format_and_start(
+        server: *StorageServer,
+        backend: *storage_io.StorageBackend,
+        options: *const volume.FormatOptions
+    ): i32
+        if server == nil or backend == nil or options == nil then
+            return format.STATUS_INVALID
+        end
+        local st: i32 = init_server(server, backend)
+        if st ~= format.STATUS_OK then
+            return st
+        end
+        local fmt_st: i32 = volume.format_volume(&server.volume, backend, options)
+        if fmt_st ~= format.STATUS_OK then
+            return fmt_st
+        end
+        server.volume_capabilities = compute_volume_capabilities(&server.volume as *const volume.VolumeState)
+        return format.STATUS_OK
+    end
+
+    export function mount_and_start(
+        server: *StorageServer,
+        backend: *storage_io.StorageBackend,
+        total_blocks: u64,
+        block_bytes_hint: u32
+    ): i32
+        if server == nil or backend == nil then
+            return format.STATUS_INVALID
+        end
+        local st: i32 = init_server(server, backend)
+        if st ~= format.STATUS_OK then
+            return st
+        end
+        local mnt_st: i32 = volume.mount_volume(&server.volume, backend, total_blocks, block_bytes_hint)
+        if mnt_st ~= format.STATUS_OK then
+            return mnt_st
+        end
+        server.volume_capabilities = compute_volume_capabilities(&server.volume as *const volume.VolumeState)
+        return format.STATUS_OK
+    end
+
+    export function register_session(
+        server: *StorageServer,
+        channel_handle: u64,
+        root_object_id: u64,
+        rights_ceiling: u32,
+        out_session_id: *u64
+    ): i32
+        if server == nil or out_session_id == nil then
+            return format.STATUS_INVALID
+        end
+        if root_object_id == format.INVALID_OBJECT_ID then
+            return format.STATUS_INVALID
+        end
+
+        // Reuse an inactive session slot if available.
+        local chosen: *ClientSession = nil
+        local idx: u64 = 0
+        while idx < server.session_count do
+            if server.sessions[idx].active == 0 then
+                chosen = &server.sessions[idx]
+                break
+            end
+            idx += 1
+        end
+
+        if chosen == nil then
+            if server.session_count == server.session_capacity then
+                local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+                if server.session_capacity > 0 then
+                    new_cap = server.session_capacity * 2
+                end
+                local elem_sz: u64 = sizeof(ClientSession) as u64
+                local raw: *u8 = storage_io.allocate_memory(server.volume.backend, new_cap * elem_sz)
+                if raw == nil then
+                    return format.STATUS_NO_MEMORY
+                end
+                if server.sessions ~= nil and server.session_count > 0 then
+                    crypto.copy_bytes(raw, server.sessions as *const u8, server.session_count * elem_sz)
+                    storage_io.free_memory(server.volume.backend, server.sessions as *u8, server.session_capacity * elem_sz)
+                end
+                server.sessions = raw as *ClientSession
+                server.session_capacity = new_cap
+            end
+            chosen = &server.sessions[server.session_count]
+            server.session_count += 1
+        end
+
+        crypto.zero_bytes(chosen as *u8, sizeof(ClientSession) as u64)
+        local sid: u64 = server.next_session_id
+        server.next_session_id += 1
+        chosen.session_id = sid
+        chosen.channel_handle = channel_handle
+        chosen.root_object_id = root_object_id
+        chosen.active_transaction_id = 0
+        chosen.rights_ceiling = rights_ceiling
+        chosen.next_slab_id = 1
+        chosen.active = 1
+        out_session_id.* = sid
+        return format.STATUS_OK
+    end
+
+    export function get_session_channel(server: *const StorageServer, session_id: u64): u64
+        if server == nil or session_id == 0 or server.sessions == nil then
+            return 0
+        end
+        local idx: u64 = 0
+        while idx < server.session_count do
+            local sess: *const ClientSession = &server.sessions[idx]
+            if sess.active ~= 0 and sess.session_id == session_id then
+                return sess.channel_handle
+            end
+            idx += 1
+        end
+        return 0
+    end
+
+    export function get_active_session_count(server: *const StorageServer): u64
+        if server == nil or server.sessions == nil then
+            return 0
+        end
+        local count: u64 = 0
+        local idx: u64 = 0
+        while idx < server.session_count do
+            if server.sessions[idx].active ~= 0 then
+                count += 1
+            end
+            idx += 1
+        end
+        return count
+    end
+
+    // Pops one active SlabEntry from session_id so storage.asm can unmap & close its VmObj handle.
+    // Returns STATUS_OK if one slab was popped, STATUS_NOT_FOUND when none remain.
+    export function pop_session_slab(
+        server: *StorageServer,
+        session_id: u64,
+        out_slab: *SlabEntry
+    ): i32
+        if server == nil or out_slab == nil then
+            return format.STATUS_INVALID
+        end
+        local sess: *ClientSession = find_session_mut(server, session_id)
+        if sess == nil then
+            return format.STATUS_NOT_FOUND
+        end
+        local idx: u64 = 0
+        while idx < sess.slab_count do
+            local entry: *SlabEntry = &sess.slabs[idx]
+            if entry.active ~= 0 then
+                crypto.copy_bytes(out_slab as *u8, entry as *const u8, sizeof(SlabEntry) as u64)
+                crypto.zero_bytes(entry as *u8, sizeof(SlabEntry) as u64)
+                return format.STATUS_OK
+            end
+            idx += 1
+        end
+        return format.STATUS_NOT_FOUND
+    end
+
+    // Attaches mapped virtual address to a previously allocated slab_id after SYS_VM_MAP succeeds.
+    export function attach_slab_mapping(
+        server: *StorageServer,
+        session_id: u64,
+        slab_id: u32,
+        mapped_ptr: *u8,
+        byte_length: u64
+    ): i32
+        if server == nil or mapped_ptr == nil or byte_length == 0 then
+            return format.STATUS_INVALID
+        end
+        local sess: *ClientSession = find_session_mut(server, session_id)
+        if sess == nil then
+            return format.STATUS_NOT_FOUND
+        end
+        local slab: *SlabEntry = find_slab_mut(sess, slab_id)
+        if slab == nil then
+            return format.STATUS_NOT_FOUND
+        end
+        slab.mapped_ptr = mapped_ptr
+        slab.byte_length = byte_length
+        return format.STATUS_OK
+    end
+
+    // Removes a slab entry (e.g., if SYS_VM_MAP failed during OPERATION_REGISTER_SLAB).
+    export function remove_slab_entry(
+        server: *StorageServer,
+        session_id: u64,
+        slab_id: u32
+    ): i32
+        if server == nil then
+            return format.STATUS_INVALID
+        end
+        local sess: *ClientSession = find_session_mut(server, session_id)
+        if sess == nil then
+            return format.STATUS_NOT_FOUND
+        end
+        local slab: *SlabEntry = find_slab_mut(sess, slab_id)
+        if slab == nil then
+            return format.STATUS_NOT_FOUND
+        end
+        crypto.zero_bytes(slab as *u8, sizeof(SlabEntry) as u64)
+        return format.STATUS_OK
+    end
+
+    // Closes a client session: deterministically auto-aborts any uncommitted MVCC transaction
+    // owned by the session and releases its growable slab table.
+    export function close_session(server: *StorageServer, session_id: u64): i32
+        if server == nil then
+            return format.STATUS_INVALID
+        end
+        local sess: *ClientSession = find_session_mut(server, session_id)
+        if sess == nil then
+            return format.STATUS_NOT_FOUND
+        end
+
+        if sess.active_transaction_id ~= 0 then
+            if server.volume.mounted ~= 0 then
+                volume.abort_transaction(&server.volume, sess.active_transaction_id)
+            end
+            sess.active_transaction_id = 0
+        end
+
+        if sess.slabs ~= nil and sess.slab_capacity > 0 then
+            storage_io.free_memory(
+                server.volume.backend,
+                sess.slabs as *u8,
+                sess.slab_capacity * (sizeof(SlabEntry) as u64)
+            )
+        end
+        crypto.zero_bytes(sess as *u8, sizeof(ClientSession) as u64)
+        return format.STATUS_OK
+    end
+
+    // Pops one active session_id (used by storage.asm during clean shutdown to unmap slabs & close handles).
+    export function pop_any_active_session(server: *const StorageServer, out_session_id: *u64): i32
+        if server == nil or out_session_id == nil then
+            return format.STATUS_INVALID
+        end
+        local idx: u64 = 0
+        while idx < server.session_count do
+            if server.sessions[idx].active ~= 0 then
+                out_session_id.* = server.sessions[idx].session_id
+                return format.STATUS_OK
+            end
+            idx += 1
+        end
+        return format.STATUS_NOT_FOUND
+    end
+
+    // Releases all server session tables and discards volume state if still mounted (0 memory leaks!).
+    export function destroy_server(server: *StorageServer)
+        if server == nil then
+            return
+        end
+        if server.sessions ~= nil then
+            local idx: u64 = 0
+            while idx < server.session_count do
+                local sess: *ClientSession = &server.sessions[idx]
+                if sess.active ~= 0 then
+                    close_session(server, sess.session_id)
+                end
+                idx += 1
+            end
+            if server.session_capacity > 0 and server.volume.backend ~= nil then
+                storage_io.free_memory(
+                    server.volume.backend,
+                    server.sessions as *u8,
+                    server.session_capacity * (sizeof(ClientSession) as u64)
+                )
+            end
+            server.sessions = nil
+            server.session_count = 0
+            server.session_capacity = 0
+        end
+        if server.volume.mounted ~= 0 then
+            volume.discard_volume_state(&server.volume)
+        end
+    end
+
+    // ========================================================================
+    // Per-Operation Handlers
+    // ========================================================================
+
+    function handle_get_volume_info(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext
+    )
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local avail: u32 = ctx.reply_capacity - (hdr_sz as u32)
+        local info: protocol.VolumeInfo
+        build_volume_info(server as *const StorageServer, session as *const ClientSession, &info)
+
+        local fmt_name: [4]u8
+        fmt_name[0] = 0x67 // 'g'
+        fmt_name[1] = 0x66 // 'f'
+        fmt_name[2] = 0x73 // 's'
+        fmt_name[3] = 0
+
+        local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        local enc_len: i32 = shim_sdk.encode_volume_info_reply(&info, &fmt_name[0], 3, pay_dst, avail)
+        if enc_len < 0 then
+            write_simple_reply(ctx, req_header, enc_len, 0, 0, 0)
+            return
+        end
+        write_simple_reply(ctx, req_header, format.STATUS_OK, enc_len as u32, 0, protocol.MESSAGE_FLAG_INLINE_DATA)
+    end
+
+    function handle_get_object_info(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext
+    )
+        local st, target_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+        local rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, target_id, &rec)
+        if rd_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+            return
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local info_sz: u32 = sizeof(protocol.ObjectInfo) as u32
+        if (ctx.reply_capacity as u64) < hdr_sz + (info_sz as u64) then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+
+        local out_info: *protocol.ObjectInfo = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *protocol.ObjectInfo
+        fill_object_info(server as *const StorageServer, session as *const ClientSession, target_id, &rec, 0, out_info)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, info_sz, 0, protocol.MESSAGE_FLAG_INLINE_DATA)
+        local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+        reply_hdr.object_id = target_id
+    end
+
+    function handle_open_child(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.OpenChildRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.OpenChildRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, start_dir_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local resolved_path: client.ByteSpan
+        local span_st: i32 = resolve_name_span_bytes(session, &req.name, inline_base, inline_len, false, &resolved_path)
+        if span_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, span_st, 0, 0, 0)
+            return
+        end
+
+        local vol_info: protocol.VolumeInfo
+        build_volume_info(server as *const StorageServer, session as *const ClientSession, &vol_info)
+
+        // Iterative multi-component relative path resolution (strictly rejects leading '/' and '..'!).
+        local walker: client.PathWalker
+        local wk_st: i32 = client.init_path_walker(&walker, resolved_path.data, resolved_path.byte_count)
+        if wk_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, wk_st, 0, 0, 0)
+            return
+        end
+
+        local current_id: u64 = start_dir_id
+        local comp_count: u64 = 0
+        while true do
+            local comp: client.ByteSpan
+            local step: i32 = client.next_path_component(&walker, &comp)
+            if step == client.PATH_WALK_DONE then
+                break
+            elseif step < 0 then
+                write_simple_reply(ctx, req_header, step, 0, 0, 0)
+                return
+            end
+
+            local val_st: i32 = shim_sdk.validate_component_name(comp.data, comp.byte_count, &vol_info)
+            if val_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, val_st, 0, 0, 0)
+                return
+            end
+
+            local child_id: u64 = 0
+            local child_kind: u16 = 0
+            local lk_st: i32 = volume.lookup_child(&server.volume, current_id, comp.data, comp.byte_count, &child_id, &child_kind)
+            if lk_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, lk_st, 0, 0, 0)
+                return
+            end
+            current_id = child_id
+            comp_count += 1
+        end
+
+        if comp_count == 0 then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, current_id, &rec)
+        if rd_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+            return
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local info_sz: u32 = sizeof(protocol.ObjectInfo) as u32
+        if (ctx.reply_capacity as u64) < hdr_sz + (info_sz as u64) then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+
+        local out_info: *protocol.ObjectInfo = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *protocol.ObjectInfo
+        fill_object_info(server as *const StorageServer, session as *const ClientSession, current_id, &rec, req.requested_rights, out_info)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, info_sz, 0, protocol.MESSAGE_FLAG_INLINE_DATA)
+        local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+        reply_hdr.object_id = current_id
+    end
+
+    function handle_list_directory(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.ListDirectoryRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.ListDirectoryRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, dir_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local dir_rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, dir_id, &dir_rec)
+        if rd_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+            return
+        end
+        if dir_rec.object.kind ~= format.OBJECT_KIND_DIRECTORY then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local cur_sz: u64 = sizeof(protocol.DirectoryCursor) as u64
+        local use_slab: bool = req.output_slab.slab_id ~= 0
+
+        local out_entries_buf: *u8 = nil
+        local out_entries_cap: u32 = 0
+        if use_slab then
+            if (ctx.reply_capacity as u64) < hdr_sz + cur_sz + 8 then
+                write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                return
+            end
+            if req.output_slab.byte_count == 0 then
+                write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+                return
+            end
+            local slab_st, slab_ptr = resolve_slab_writable(
+                session,
+                req.output_slab.slab_id,
+                req.output_slab.slab_offset,
+                req.output_slab.byte_count
+            )
+            if slab_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, slab_st, 0, 0, 0)
+                return
+            end
+            out_entries_buf = slab_ptr
+            if req.output_slab.byte_count > 0x7FFF_FFFF then
+                out_entries_cap = 0x7FFF_FFFF
+            else
+                out_entries_cap = req.output_slab.byte_count as u32
+            end
+        else
+            if (ctx.reply_capacity as u64) < hdr_sz + cur_sz then
+                write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                return
+            end
+            local avail: u64 = (ctx.reply_capacity as u64) - hdr_sz - cur_sz
+            local inline_cap: u64 = (shim_sdk.INLINE_PAYLOAD_LIMIT as u64) - cur_sz
+            if avail > inline_cap then
+                avail = inline_cap
+            end
+            if req.output_slab.byte_count > 0 and req.output_slab.byte_count < avail then
+                avail = req.output_slab.byte_count
+            end
+            out_entries_buf = ((ctx.reply_buffer as usize) + (hdr_sz as usize) + (cur_sz as usize)) as *u8
+            out_entries_cap = avail as u32
+        end
+
+        local vol_cursor: volume.DirectoryCursor
+        vol_cursor.next_hash = req.cursor.primary
+        vol_cursor.next_collision_sequence = (req.cursor.secondary & 0xFFFF_FFFF) as u32
+        vol_cursor.state = ((req.cursor.secondary >> 32) & 0xFFFF_FFFF) as u32
+
+        local write_offset: u32 = 0
+        local entry_count: u32 = 0
+        local exhausted: bool = false
+        local stack_name: [512]u8
+
+        while true do
+            local saved_cursor: volume.DirectoryCursor
+            saved_cursor.next_hash = vol_cursor.next_hash
+            saved_cursor.next_collision_sequence = vol_cursor.next_collision_sequence
+            saved_cursor.state = vol_cursor.state
+
+            local info: volume.DirectoryEntryInfo
+            crypto.zero_bytes(&info as *u8, sizeof(volume.DirectoryEntryInfo) as u64)
+            info.name_buffer = &stack_name[0]
+            info.name_capacity = STACK_NAME_SCRATCH_BYTES
+
+            local heap_name: *u8 = nil
+            local heap_cap: u64 = 0
+            local ls_st: i32 = volume.list_directory_next(&server.volume, dir_id, &vol_cursor, &info)
+            if ls_st == format.STATUS_NOT_FOUND then
+                exhausted = true
+                break
+            elseif ls_st == format.STATUS_OUT_OF_RANGE then
+                // Arbitrary-length filename > 512 B: allocate exact buffer and re-read from saved_cursor!
+                vol_cursor.next_hash = saved_cursor.next_hash
+                vol_cursor.next_collision_sequence = saved_cursor.next_collision_sequence
+                vol_cursor.state = saved_cursor.state
+                heap_cap = info.name_bytes
+                heap_name = storage_io.allocate_memory(server.volume.backend, heap_cap)
+                if heap_name == nil then
+                    write_simple_reply(ctx, req_header, format.STATUS_NO_MEMORY, 0, 0, 0)
+                    return
+                end
+                info.name_buffer = heap_name
+                info.name_capacity = heap_cap
+                ls_st = volume.list_directory_next(&server.volume, dir_id, &vol_cursor, &info)
+                if ls_st ~= format.STATUS_OK then
+                    storage_io.free_memory(server.volume.backend, heap_name, heap_cap)
+                    write_simple_reply(ctx, req_header, ls_st, 0, 0, 0)
+                    return
+                end
+            elseif ls_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, ls_st, 0, 0, 0)
+                return
+            end
+
+            local name_ptr: *const u8 = &stack_name[0]
+            if heap_name ~= nil then
+                name_ptr = heap_name as *const u8
+            end
+
+            local spec: shim_sdk.DirectoryEntrySpec
+            spec.object_id = info.child_object_id
+            spec.entry_cookie = info.child_object_id
+            spec.name = name_ptr
+            spec.name_bytes = info.name_bytes
+            spec.kind = info.child_kind
+            spec.flags = 0
+            spec.reserved = 0
+
+            local pack_st: i32 = shim_sdk.pack_directory_entry(out_entries_buf, out_entries_cap, &write_offset, &spec)
+            if heap_name ~= nil then
+                storage_io.free_memory(server.volume.backend, heap_name, heap_cap)
+            end
+
+            if pack_st == format.STATUS_OUT_OF_RANGE then
+                if entry_count == 0 then
+                    write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                    return
+                end
+                // Restore cursor before the entry that did not fit so next page starts cleanly here!
+                vol_cursor.next_hash = saved_cursor.next_hash
+                vol_cursor.next_collision_sequence = saved_cursor.next_collision_sequence
+                vol_cursor.state = saved_cursor.state
+                break
+            elseif pack_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, pack_st, 0, 0, 0)
+                return
+            end
+
+            entry_count += 1
+        end
+
+        local out_cursor: protocol.DirectoryCursor
+        if exhausted or vol_cursor.state == 2 then
+            out_cursor.primary = 0
+            out_cursor.secondary = 0
+        else
+            out_cursor.primary = vol_cursor.next_hash
+            out_cursor.secondary = (vol_cursor.next_collision_sequence as u64) | ((vol_cursor.state as u64) << 32)
+        end
+
+        local cur_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(cur_dst, &out_cursor as *const u8, cur_sz)
+
+        if use_slab then
+            local written_u64: u64 = write_offset as u64
+            local len_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize) + (cur_sz as usize)) as *u8
+            crypto.copy_bytes(len_dst, &written_u64 as *const u8, 8)
+            write_simple_reply(ctx, req_header, format.STATUS_OK, (cur_sz + 8) as u32, entry_count, protocol.MESSAGE_FLAG_SLAB_DATA)
+        else
+            write_simple_reply(ctx, req_header, format.STATUS_OK, (cur_sz as u32) + write_offset, entry_count, protocol.MESSAGE_FLAG_INLINE_DATA)
+        end
+    end
+
+    function handle_read_directory_entry_name(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(ReadDirectoryEntryNameRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: ReadDirectoryEntryNameRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, dir_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        // Scan directory entries to locate matching entry_cookie (= child_object_id).
+        local vol_cursor: volume.DirectoryCursor
+        crypto.zero_bytes(&vol_cursor as *u8, sizeof(volume.DirectoryCursor) as u64)
+
+        local found_name: *u8 = nil
+        local found_len: u64 = 0
+        local found: bool = false
+        local stack_name: [512]u8
+
+        while true do
+            local saved_cursor: volume.DirectoryCursor
+            saved_cursor.next_hash = vol_cursor.next_hash
+            saved_cursor.next_collision_sequence = vol_cursor.next_collision_sequence
+            saved_cursor.state = vol_cursor.state
+
+            local info: volume.DirectoryEntryInfo
+            crypto.zero_bytes(&info as *u8, sizeof(volume.DirectoryEntryInfo) as u64)
+            info.name_buffer = nil
+            info.name_capacity = 0
+
+            local ls_st: i32 = volume.list_directory_next(&server.volume, dir_id, &vol_cursor, &info)
+            if ls_st == format.STATUS_NOT_FOUND then
+                break
+            elseif ls_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, ls_st, 0, 0, 0)
+                return
+            end
+
+            if info.child_object_id == req.entry_cookie then
+                found_len = info.name_bytes
+                if found_len <= STACK_NAME_SCRATCH_BYTES then
+                    info.name_buffer = &stack_name[0]
+                    info.name_capacity = STACK_NAME_SCRATCH_BYTES
+                else
+                    found_name = storage_io.allocate_memory(server.volume.backend, found_len)
+                    if found_name == nil then
+                        write_simple_reply(ctx, req_header, format.STATUS_NO_MEMORY, 0, 0, 0)
+                        return
+                    end
+                    info.name_buffer = found_name
+                    info.name_capacity = found_len
+                end
+                local re_st: i32 = volume.list_directory_next(&server.volume, dir_id, &saved_cursor, &info)
+                if re_st ~= format.STATUS_OK then
+                    if found_name ~= nil then
+                        storage_io.free_memory(server.volume.backend, found_name, found_len)
+                    end
+                    write_simple_reply(ctx, req_header, re_st, 0, 0, 0)
+                    return
+                end
+                found = true
+                break
+            end
+        end
+
+        if not found then
+            write_simple_reply(ctx, req_header, format.STATUS_NOT_FOUND, 0, 0, 0)
+            return
+        end
+
+        local src_base: *const u8 = &stack_name[0]
+        if found_name ~= nil then
+            src_base = found_name as *const u8
+        end
+
+        local slice_len: u64 = 0
+        if req.byte_offset < found_len then
+            local rem: u64 = found_len - req.byte_offset
+            slice_len = rem
+            if req.byte_count < slice_len then
+                slice_len = req.byte_count
+            end
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        if req.output_slab.slab_id ~= 0 then
+            if (ctx.reply_capacity as u64) < hdr_sz + 8 then
+                if found_name ~= nil then
+                    storage_io.free_memory(server.volume.backend, found_name, found_len)
+                end
+                write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                return
+            end
+            local cap: u64 = req.output_slab.byte_count
+            if slice_len > cap then
+                slice_len = cap
+            end
+            local slab_st, dst_ptr = resolve_slab_writable(session, req.output_slab.slab_id, req.output_slab.slab_offset, slice_len)
+            if slab_st ~= format.STATUS_OK then
+                if found_name ~= nil then
+                    storage_io.free_memory(server.volume.backend, found_name, found_len)
+                end
+                write_simple_reply(ctx, req_header, slab_st, 0, 0, 0)
+                return
+            end
+            if slice_len > 0 then
+                crypto.copy_bytes(dst_ptr, ((src_base as usize) + (req.byte_offset as usize)) as *const u8, slice_len)
+            end
+            if found_name ~= nil then
+                storage_io.free_memory(server.volume.backend, found_name, found_len)
+            end
+            local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+            crypto.copy_bytes(pay_dst, &slice_len as *const u8, 8)
+            write_simple_reply(ctx, req_header, format.STATUS_OK, 8, slice_len as u32, protocol.MESSAGE_FLAG_SLAB_DATA)
+            return
+        end
+
+        local max_inline: u64 = (ctx.reply_capacity as u64) - hdr_sz
+        if max_inline > (shim_sdk.INLINE_PAYLOAD_LIMIT as u64) then
+            max_inline = shim_sdk.INLINE_PAYLOAD_LIMIT as u64
+        end
+        if slice_len > max_inline then
+            if found_name ~= nil then
+                storage_io.free_memory(server.volume.backend, found_name, found_len)
+            end
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+
+        if slice_len > 0 then
+            local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+            crypto.copy_bytes(pay_dst, ((src_base as usize) + (req.byte_offset as usize)) as *const u8, slice_len)
+        end
+        if found_name ~= nil then
+            storage_io.free_memory(server.volume.backend, found_name, found_len)
+        end
+        write_simple_reply(ctx, req_header, format.STATUS_OK, slice_len as u32, slice_len as u32, protocol.MESSAGE_FLAG_INLINE_DATA)
+    end
+
+    function handle_read_bytes(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.TransferRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.TransferRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local raw_obj: u64 = req.object_id
+        if raw_obj == 0 then
+            raw_obj = req_header.object_id
+        end
+        local st, file_id = resolve_confined_object(server, session as *const ClientSession, raw_obj)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local file_rec: format.DirectoryRecord
+        local obj_st: i32 = volume.get_object_record(&server.volume, file_id, &file_rec)
+        if obj_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, obj_st, 0, 0, 0)
+            return
+        end
+        if file_rec.object.kind ~= format.OBJECT_KIND_FILE then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local rep_sz: u64 = sizeof(protocol.TransferReply) as u64
+        if (ctx.reply_capacity as u64) < hdr_sz + rep_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+
+        local bytes_read: u64 = 0
+        local use_slab: bool = req.slab_id ~= 0
+
+        if use_slab then
+            local slab_st, dst_ptr = resolve_slab_writable(session, req.slab_id, req.slab_offset, req.byte_count)
+            if slab_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, slab_st, 0, 0, 0)
+                return
+            end
+            local rd_st: i32 = volume.read_file(&server.volume, file_id, req.file_offset, dst_ptr, req.byte_count, &bytes_read)
+            if rd_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+                return
+            end
+        else
+            local avail_inline: u64 = (ctx.reply_capacity as u64) - hdr_sz - rep_sz
+            local max_inline: u64 = (shim_sdk.INLINE_PAYLOAD_LIMIT as u64) - rep_sz
+            if avail_inline > max_inline then
+                avail_inline = max_inline
+            end
+            local expected_read: u64 = 0
+            if req.file_offset < file_rec.object.size_bytes then
+                expected_read = file_rec.object.size_bytes - req.file_offset
+                if req.byte_count < expected_read then
+                    expected_read = req.byte_count
+                end
+            end
+            if expected_read > avail_inline then
+                write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                return
+            end
+            local data_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize) + (rep_sz as usize)) as *u8
+            local rd_st: i32 = volume.read_file(&server.volume, file_id, req.file_offset, data_dst, expected_read, &bytes_read)
+            if rd_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local reply: protocol.TransferReply
+        crypto.zero_bytes(&reply as *u8, rep_sz)
+        reply.request_id = req.request_id
+        if reply.request_id == 0 then
+            reply.request_id = req_header.request_id
+        end
+        reply.bytes_transferred = bytes_read
+        reply.updated_size = file_rec.object.size_bytes
+        reply.content_version = file_rec.object.content_version
+        reply.status = format.STATUS_OK
+        if req.file_offset + bytes_read >= file_rec.object.size_bytes then
+            reply.flags = TRANSFER_FLAG_END_OF_FILE
+        end
+
+        local rep_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(rep_dst, &reply as *const u8, rep_sz)
+
+        if use_slab then
+            write_simple_reply(ctx, req_header, format.STATUS_OK, rep_sz as u32, 0, protocol.MESSAGE_FLAG_SLAB_DATA)
+        else
+            write_simple_reply(ctx, req_header, format.STATUS_OK, (rep_sz + bytes_read) as u32, 0, protocol.MESSAGE_FLAG_INLINE_DATA)
+        end
+    end
+
+    function handle_write_bytes(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.TransferRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.TransferRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local raw_obj: u64 = req.object_id
+        if raw_obj == 0 then
+            raw_obj = req_header.object_id
+        end
+        local st, file_id = resolve_confined_object(server, session as *const ClientSession, raw_obj)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req.transaction_id
+        if tx_id == 0 then
+            tx_id = req_header.transaction_id
+        end
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        local src_ptr: *const u8 = nil
+        if req.slab_id ~= 0 then
+            local slab: *SlabEntry = find_slab_mut(session, req.slab_id)
+            if slab == nil or slab.mapped_ptr == nil then
+                write_simple_reply(ctx, req_header, format.STATUS_NOT_FOUND, 0, 0, 0)
+                return
+            end
+            if req.slab_offset > slab.byte_length or req.byte_count > slab.byte_length - req.slab_offset then
+                write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                return
+            end
+            src_ptr = ((slab.mapped_ptr as usize) + (req.slab_offset as usize)) as *const u8
+        else
+            if req.byte_count > payload_len - fixed_sz then
+                write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+                return
+            end
+            if req.byte_count > 0 then
+                src_ptr = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+            end
+        end
+
+        // Check file kind & immutability before touching transaction.
+        local pre_rec: format.DirectoryRecord
+        local pre_st: i32 = volume.get_object_record(&server.volume, file_id, &pre_rec)
+        if pre_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, pre_st, 0, 0, 0)
+            return
+        end
+        if pre_rec.object.kind ~= format.OBJECT_KIND_FILE then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+        if (pre_rec.object.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+            write_simple_reply(ctx, req_header, format.STATUS_ACCESS_DENIED, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, file_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local wr_st: i32 = volume.write_file(&server.volume, file_id, req.file_offset, src_ptr, req.byte_count)
+        if wr_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, wr_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local post_rec: format.DirectoryRecord
+        volume.get_object_record(&server.volume, file_id, &post_rec)
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local rep_sz: u64 = sizeof(protocol.TransferReply) as u64
+        if (ctx.reply_capacity as u64) < hdr_sz + rep_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+        local reply: protocol.TransferReply
+        crypto.zero_bytes(&reply as *u8, rep_sz)
+        reply.request_id = req.request_id
+        if reply.request_id == 0 then
+            reply.request_id = req_header.request_id
+        end
+        reply.bytes_transferred = req.byte_count
+        reply.updated_size = post_rec.object.size_bytes
+        reply.content_version = post_rec.object.content_version
+        reply.status = format.STATUS_OK
+        if tx_id == 0 then
+            reply.flags = TRANSFER_FLAG_MEDIA_DURABLE
+        end
+
+        local rep_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(rep_dst, &reply as *const u8, rep_sz)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, rep_sz as u32, 0, 0)
+    end
+
+    function handle_set_file_size(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        if payload_len < (sizeof(SetFileSizeRequest) as u64) then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+        local req: SetFileSizeRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, sizeof(SetFileSizeRequest) as u64)
+
+        local st, file_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, file_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local sz_st: i32 = volume.set_file_size(&server.volume, file_id, req.new_size_bytes)
+        if sz_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, sz_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local post_rec: format.DirectoryRecord
+        volume.get_object_record(&server.volume, file_id, &post_rec)
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local rep_sz: u64 = sizeof(protocol.TransferReply) as u64
+        if (ctx.reply_capacity as u64) < hdr_sz + rep_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+        local reply: protocol.TransferReply
+        crypto.zero_bytes(&reply as *u8, rep_sz)
+        reply.request_id = req_header.request_id
+        reply.updated_size = post_rec.object.size_bytes
+        reply.content_version = post_rec.object.content_version
+        reply.status = format.STATUS_OK
+        if tx_id == 0 then
+            reply.flags = TRANSFER_FLAG_MEDIA_DURABLE
+        end
+
+        local rep_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(rep_dst, &reply as *const u8, rep_sz)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, rep_sz as u32, 0, 0)
+    end
+
+    function handle_create_object(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.CreateObjectRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.CreateObjectRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, parent_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local name_span: client.ByteSpan
+        local span_st: i32 = resolve_name_span_bytes(session, &req.name, inline_base, inline_len, false, &name_span)
+        if span_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, span_st, 0, 0, 0)
+            return
+        end
+
+        local vol_info: protocol.VolumeInfo
+        build_volume_info(server as *const StorageServer, session as *const ClientSession, &vol_info)
+        local val_st: i32 = shim_sdk.validate_component_name(name_span.data, name_span.byte_count, &vol_info)
+        if val_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, val_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, parent_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local new_id: u64 = 0
+        local cr_st: i32 = format.STATUS_UNSUPPORTED
+        if req.kind == protocol.OBJECT_KIND_DIRECTORY then
+            cr_st = volume.create_directory(&server.volume, parent_id, name_span.data, name_span.byte_count, &new_id)
+        elseif req.kind == protocol.OBJECT_KIND_FILE then
+            cr_st = volume.create_file(&server.volume, parent_id, name_span.data, name_span.byte_count, &new_id)
+        else
+            write_simple_reply(ctx, req_header, format.STATUS_UNSUPPORTED, 0, 0, 0)
+            return
+        end
+
+        if cr_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, cr_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            volume.transaction_touch_object(&server.volume, tx_id, new_id)
+        else
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, new_id, &rec)
+        if rd_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+            return
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local info_sz: u32 = sizeof(protocol.ObjectInfo) as u32
+        if (ctx.reply_capacity as u64) < hdr_sz + (info_sz as u64) then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+        local out_info: *protocol.ObjectInfo = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *protocol.ObjectInfo
+        fill_object_info(server as *const StorageServer, session as *const ClientSession, new_id, &rec, req.requested_rights, out_info)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, info_sz, 0, protocol.MESSAGE_FLAG_INLINE_DATA)
+        local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+        reply_hdr.object_id = new_id
+    end
+
+    function handle_delete_child(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.NameSpan) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local span: protocol.NameSpan
+        crypto.copy_bytes(&span as *u8, payload_ptr, fixed_sz)
+
+        local st, parent_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local name_span: client.ByteSpan
+        local span_st: i32 = resolve_name_span_bytes(session, &span, inline_base, inline_len, false, &name_span)
+        if span_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, span_st, 0, 0, 0)
+            return
+        end
+
+        local vol_info: protocol.VolumeInfo
+        build_volume_info(server as *const StorageServer, session as *const ClientSession, &vol_info)
+        local val_st: i32 = shim_sdk.validate_component_name(name_span.data, name_span.byte_count, &vol_info)
+        if val_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, val_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, parent_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local del_st: i32 = volume.delete_child(&server.volume, parent_id, name_span.data, name_span.byte_count)
+        if del_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, del_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_rename_child(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.RenameChildRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.RenameChildRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st1, src_dir_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st1 ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st1, 0, 0, 0)
+            return
+        end
+        local st2, dst_dir_id = resolve_confined_object(server, session as *const ClientSession, req.destination_directory_id)
+        if st2 ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st2, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local src_span: client.ByteSpan
+        local s1_st: i32 = resolve_name_span_bytes(session, &req.source_name, inline_base, inline_len, false, &src_span)
+        if s1_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, s1_st, 0, 0, 0)
+            return
+        end
+        local dst_span: client.ByteSpan
+        local s2_st: i32 = resolve_name_span_bytes(session, &req.destination_name, inline_base, inline_len, false, &dst_span)
+        if s2_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, s2_st, 0, 0, 0)
+            return
+        end
+
+        local vol_info: protocol.VolumeInfo
+        build_volume_info(server as *const StorageServer, session as *const ClientSession, &vol_info)
+        local v1: i32 = shim_sdk.validate_component_name(src_span.data, src_span.byte_count, &vol_info)
+        if v1 ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, v1, 0, 0, 0)
+            return
+        end
+        local v2: i32 = shim_sdk.validate_component_name(dst_span.data, dst_span.byte_count, &vol_info)
+        if v2 ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, v2, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local t1: i32 = volume.transaction_touch_object(&server.volume, tx_id, src_dir_id)
+            if t1 ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, t1, 0, 0, 0)
+                return
+            end
+            if dst_dir_id ~= src_dir_id then
+                local t2: i32 = volume.transaction_touch_object(&server.volume, tx_id, dst_dir_id)
+                if t2 ~= format.STATUS_OK then
+                    write_simple_reply(ctx, req_header, t2, 0, 0, 0)
+                    return
+                end
+            end
+        end
+
+        local rparams: volume.RenameParams
+        rparams.source_directory_id = src_dir_id
+        rparams.source_name = src_span.data
+        rparams.source_name_bytes = src_span.byte_count
+        rparams.target_directory_id = dst_dir_id
+        rparams.target_name = dst_span.data
+        rparams.target_name_bytes = dst_span.byte_count
+
+        local rn_st: i32 = volume.rename_child(&server.volume, &rparams)
+        if rn_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rn_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_set_object_info(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.SetObjectInfoRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.SetObjectInfoRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, target_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        if (req.field_mask & client.SET_OBJECT_INFO_FIELD_KEY_SLOT) ~= 0 then
+            write_simple_reply(ctx, req_header, format.STATUS_UNSUPPORTED, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, target_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local cur_rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, target_id, &cur_rec)
+        if rd_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+            return
+        end
+
+        local update_quota: bool = (req.field_mask & client.SET_OBJECT_INFO_FIELD_QUOTA) ~= 0
+        local update_mod: bool = (req.field_mask & client.SET_OBJECT_INFO_FIELD_MODIFIED) ~= 0
+        local update_cre: bool = (req.field_mask & client.SET_OBJECT_INFO_FIELD_CREATED) ~= 0
+        local update_flags: bool = (req.field_mask & client.SET_OBJECT_INFO_FIELD_FLAGS) ~= 0
+
+        // Reject quota/timestamp changes on an immutable object unless immutability is being cleared.
+        if (cur_rec.object.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+            if update_quota or update_mod or update_cre then
+                write_simple_reply(ctx, req_header, format.STATUS_ACCESS_DENIED, 0, 0, 0)
+                return
+            end
+        end
+
+        if update_quota then
+            local q_st: i32 = volume.set_subtree_quota(&server.volume, target_id, req.subtree_quota_bytes)
+            if q_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, q_st, 0, 0, 0)
+                return
+            end
+        end
+
+        if update_mod or update_cre then
+            local ts_st: i32 = update_object_timestamps(
+                server,
+                target_id,
+                update_mod,
+                req.modified_nanoseconds,
+                update_cre,
+                req.created_nanoseconds
+            )
+            if ts_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, ts_st, 0, 0, 0)
+                return
+            end
+        end
+
+        if update_flags then
+            local gfs_flags: u16 = 0
+            if (req.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+                gfs_flags = gfs_flags | format.OBJECT_FLAG_IMMUTABLE
+            end
+            if (req.flags & format.OBJECT_FLAG_COMPRESS_LZ4) ~= 0 or (req.flags & protocol.OBJECT_INFO_FLAG_COMPRESSED) ~= 0 then
+                gfs_flags = gfs_flags | format.OBJECT_FLAG_COMPRESS_LZ4
+            end
+            local fl_st: i32 = volume.set_object_flags(&server.volume, target_id, gfs_flags)
+            if fl_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, fl_st, 0, 0, 0)
+                return
+            end
+        end
+
+        if tx_id == 0 and (update_quota or update_mod or update_cre or update_flags) then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_flush(
+        server: *StorageServer,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext
+    )
+        local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+        if cp_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+            return
+        end
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local rep_sz: u64 = sizeof(protocol.TransferReply) as u64
+        if (ctx.reply_capacity as u64) >= hdr_sz + rep_sz then
+            local reply: protocol.TransferReply
+            crypto.zero_bytes(&reply as *u8, rep_sz)
+            reply.request_id = req_header.request_id
+            reply.status = format.STATUS_OK
+            reply.flags = TRANSFER_FLAG_MEDIA_DURABLE
+            local rep_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+            crypto.copy_bytes(rep_dst, &reply as *const u8, rep_sz)
+            write_simple_reply(ctx, req_header, format.STATUS_OK, rep_sz as u32, 0, 0)
+        else
+            write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+        end
+    end
+
+    function handle_attribute_get(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(AttributeGetRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: AttributeGetRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, target_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local name_span: client.ByteSpan
+        local span_st: i32 = resolve_name_span_bytes(session, &req.name, inline_base, inline_len, false, &name_span)
+        if span_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, span_st, 0, 0, 0)
+            return
+        end
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        if (ctx.reply_capacity as u64) < hdr_sz + 8 then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+        local params: volume.AttributeParams
+        crypto.zero_bytes(&params as *u8, sizeof(volume.AttributeParams) as u64)
+        params.name = name_span.data
+        params.name_bytes = name_span.byte_count
+
+        if req.output_slab.slab_id ~= 0 then
+            local slab_st, dst_ptr = resolve_slab_writable(
+                session,
+                req.output_slab.slab_id,
+                req.output_slab.slab_offset,
+                req.output_slab.byte_count
+            )
+            if slab_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, slab_st, 0, 0, 0)
+                return
+            end
+            params.value_buffer = dst_ptr
+            params.value_capacity = req.output_slab.byte_count
+            local get_st: i32 = volume.get_attribute(&server.volume, target_id, &params)
+            if get_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, get_st, 0, params.value_bytes as u32, 0)
+                return
+            end
+            local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+            crypto.copy_bytes(pay_dst, &params.value_bytes as *const u8, 8)
+            write_simple_reply(ctx, req_header, format.STATUS_OK, 8, params.value_bytes as u32, protocol.MESSAGE_FLAG_SLAB_DATA)
+            return
+        end
+
+        local avail: u64 = (ctx.reply_capacity as u64) - hdr_sz - 8
+        local max_inline: u64 = (shim_sdk.INLINE_PAYLOAD_LIMIT as u64) - 8
+        if avail > max_inline then
+            avail = max_inline
+        end
+        local val_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize) + 8) as *u8
+        params.value_buffer = val_dst
+        params.value_capacity = avail
+        local get_st: i32 = volume.get_attribute(&server.volume, target_id, &params)
+        if get_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, get_st, 0, params.value_bytes as u32, 0)
+            return
+        end
+        local len_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(len_dst, &params.value_bytes as *const u8, 8)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, (8 + params.value_bytes) as u32, params.value_bytes as u32, protocol.MESSAGE_FLAG_INLINE_DATA)
+    end
+
+    function handle_attribute_set(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(AttributeSetRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: AttributeSetRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st, target_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local name_span: client.ByteSpan
+        local n_st: i32 = resolve_name_span_bytes(session, &req.name, inline_base, inline_len, false, &name_span)
+        if n_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, n_st, 0, 0, 0)
+            return
+        end
+        local val_span: client.ByteSpan
+        local v_st: i32 = resolve_name_span_bytes(session, &req.value, inline_base, inline_len, true, &val_span)
+        if v_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, v_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, target_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local params: volume.AttributeParams
+        crypto.zero_bytes(&params as *u8, sizeof(volume.AttributeParams) as u64)
+        params.name = name_span.data
+        params.name_bytes = name_span.byte_count
+        params.value = val_span.data
+        params.value_bytes = val_span.byte_count
+
+        local set_st: i32 = volume.set_attribute(&server.volume, target_id, &params)
+        if set_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, set_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_attribute_delete(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.NameSpan) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local span: protocol.NameSpan
+        crypto.copy_bytes(&span as *u8, payload_ptr, fixed_sz)
+
+        local st, target_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        local inline_base: *const u8 = ((payload_ptr as usize) + (fixed_sz as usize)) as *const u8
+        local inline_len: u64 = payload_len - fixed_sz
+        local name_span: client.ByteSpan
+        local n_st: i32 = resolve_name_span_bytes(session, &span, inline_base, inline_len, false, &name_span)
+        if n_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, n_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, target_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local del_st: i32 = volume.delete_attribute(&server.volume, target_id, name_span.data, name_span.byte_count)
+        if del_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, del_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_clone_range(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        local fixed_sz: u64 = sizeof(protocol.CloneRangeRequest) as u64
+        if payload_len < fixed_sz then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        local req: protocol.CloneRangeRequest
+        crypto.copy_bytes(&req as *u8, payload_ptr, fixed_sz)
+
+        local st_dst, dst_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st_dst ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st_dst, 0, 0, 0)
+            return
+        end
+        local st_src, src_id = resolve_confined_object(server, session as *const ClientSession, req.source_object_id)
+        if st_src ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st_src, 0, 0, 0)
+            return
+        end
+
+        local tx_id: u64 = req_header.transaction_id
+        local tx_chk: i32 = check_transaction_owner(session as *const ClientSession, tx_id)
+        if tx_chk ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, tx_chk, 0, 0, 0)
+            return
+        end
+
+        if tx_id ~= 0 then
+            local touch_st: i32 = volume.transaction_touch_object(&server.volume, tx_id, dst_id)
+            if touch_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, touch_st, 0, 0, 0)
+                return
+            end
+        end
+
+        local cparams: volume.CloneParams
+        cparams.source_object_id = src_id
+        cparams.source_offset = req.source_file_offset
+        cparams.target_object_id = dst_id
+        cparams.target_offset = req.target_file_offset
+        cparams.byte_count = req.byte_count
+
+        local cl_st: i32 = volume.clone_file_range(&server.volume, &cparams)
+        if cl_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, cl_st, 0, 0, 0)
+            return
+        end
+
+        if tx_id == 0 then
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_snapshot_control(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext
+    )
+        // Volume-wide snapshot creation/deletion requires root volume authority.
+        if session.root_object_id ~= format.ROOT_DIRECTORY_ID then
+            write_simple_reply(ctx, req_header, format.STATUS_ACCESS_DENIED, 0, 0, 0)
+            return
+        end
+
+        if req_header.auxiliary == SNAPSHOT_OP_CREATE then
+            local snap_id: u64 = 0
+            local st: i32 = volume.create_snapshot(&server.volume, &snap_id)
+            if st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, st, 0, 0, 0)
+                return
+            end
+            local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+            if (ctx.reply_capacity as u64) >= hdr_sz + 8 then
+                local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+                crypto.copy_bytes(pay_dst, &snap_id as *const u8, 8)
+                write_simple_reply(ctx, req_header, format.STATUS_OK, 8, 0, 0)
+            else
+                write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+            end
+            local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+            reply_hdr.object_id = snap_id
+            return
+        elseif req_header.auxiliary == SNAPSHOT_OP_DELETE then
+            local snap_id: u64 = req_header.object_id
+            if snap_id == 0 and payload_len >= 8 then
+                crypto.copy_bytes(&snap_id as *u8, payload_ptr, 8)
+            end
+            local st: i32 = volume.delete_snapshot(&server.volume, snap_id)
+            if st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, st, 0, 0, 0)
+                return
+            end
+            local cp_st: i32 = volume.checkpoint_volume(&server.volume)
+            if cp_st ~= format.STATUS_OK then
+                write_simple_reply(ctx, req_header, cp_st, 0, 0, 0)
+                return
+            end
+            write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+            return
+        end
+
+        write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+    end
+
+    function handle_verify_integrity(
+        server: *StorageServer,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext
+    )
+        local checked_pages: u64 = 0
+        local checked_objects: u64 = 0
+        local st: i32 = volume.verify_volume(&server.volume, &checked_pages, &checked_objects)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+        local rep: VerifyIntegrityReply
+        rep.checked_pages = checked_pages
+        rep.checked_objects = checked_objects
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local rep_sz: u32 = sizeof(VerifyIntegrityReply) as u32
+        if (ctx.reply_capacity as u64) < hdr_sz + (rep_sz as u64) then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+        local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(pay_dst, &rep as *const u8, rep_sz as u64)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, rep_sz, 0, 0)
+    end
+
+    function handle_derive_root(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext,
+        action: *DispatchAction
+    )
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local payload_ptr: *const u8 = ((ctx.request_buffer as usize) + (hdr_sz as usize)) as *const u8
+        local payload_len: u64 = req_header.payload_bytes as u64
+
+        local st, target_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+
+        local requested_rights: u32 = req_header.auxiliary
+        if requested_rights == 0 and payload_len >= 4 then
+            crypto.copy_bytes(&requested_rights as *u8, payload_ptr, 4)
+        end
+        local attenuated: u32 = shim_sdk.attenuate_rights(session.rights_ceiling, requested_rights)
+
+        local new_session_id: u64 = 0
+        local reg_st: i32 = register_session(server, ctx.incoming_handle, target_id, attenuated, &new_session_id)
+        if reg_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, reg_st, 0, 0, 0)
+            return
+        end
+
+        action.flags = ACTION_DERIVE_CHANNEL
+        action.derived_session_id = new_session_id
+        action.derived_channel_handle = ctx.incoming_handle
+        action.target_object_id = target_id
+
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, attenuated, 0)
+        local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+        reply_hdr.object_id = target_id
+    end
+
+    function handle_register_slab(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext,
+        action: *DispatchAction
+    )
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        local payload_ptr: *const u8 = ((ctx.request_buffer as usize) + (hdr_sz as usize)) as *const u8
+        local payload_len: u64 = req_header.payload_bytes as u64
+
+        local byte_length: u64 = 0
+        if payload_len >= 8 then
+            crypto.copy_bytes(&byte_length as *u8, payload_ptr, 8)
+        else
+            byte_length = req_header.auxiliary as u64
+        end
+        if byte_length == 0 then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        // Reuse an inactive slab slot or grow the session's dynamic SlabEntry[] array.
+        local chosen: *SlabEntry = nil
+        local idx: u64 = 0
+        while idx < session.slab_count do
+            if session.slabs[idx].active == 0 then
+                chosen = &session.slabs[idx]
+                break
+            end
+            idx += 1
+        end
+
+        if chosen == nil then
+            if session.slab_count == session.slab_capacity then
+                local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+                if session.slab_capacity > 0 then
+                    new_cap = session.slab_capacity * 2
+                end
+                local elem_sz: u64 = sizeof(SlabEntry) as u64
+                local raw: *u8 = storage_io.allocate_memory(server.volume.backend, new_cap * elem_sz)
+                if raw == nil then
+                    write_simple_reply(ctx, req_header, format.STATUS_NO_MEMORY, 0, 0, 0)
+                    return
+                end
+                if session.slabs ~= nil and session.slab_count > 0 then
+                    crypto.copy_bytes(raw, session.slabs as *const u8, session.slab_count * elem_sz)
+                    storage_io.free_memory(server.volume.backend, session.slabs as *u8, session.slab_capacity * elem_sz)
+                end
+                session.slabs = raw as *SlabEntry
+                session.slab_capacity = new_cap
+            end
+            chosen = &session.slabs[session.slab_count]
+            session.slab_count += 1
+        end
+
+        local sid: u32 = session.next_slab_id
+        session.next_slab_id += 1
+        if session.next_slab_id == 0 then
+            session.next_slab_id = 1
+        end
+
+        chosen.slab_id = sid
+        chosen.active = 1
+        chosen.vmo_handle = ctx.incoming_handle
+        chosen.mapped_ptr = nil
+        chosen.byte_length = byte_length
+
+        action.flags = ACTION_REGISTER_SLAB
+        action.slab_id = sid
+        action.slab_vmo_handle = ctx.incoming_handle
+        action.byte_count = byte_length
+
+        local sid_u64: u64 = sid as u64
+        if (ctx.reply_capacity as u64) < hdr_sz + 8 then
+            write_simple_reply(ctx, req_header, format.STATUS_OK, 0, sid, 0)
+            return
+        end
+        local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(pay_dst, &sid_u64 as *const u8, 8)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 8, sid, 0)
+    end
+
+    function handle_unregister_slab(
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        payload_ptr: *const u8,
+        payload_len: u64,
+        ctx: *RequestContext,
+        action: *DispatchAction
+    )
+        local sid: u32 = req_header.auxiliary
+        if sid == 0 and payload_len >= 4 then
+            crypto.copy_bytes(&sid as *u8, payload_ptr, 4)
+        end
+        local slab: *SlabEntry = find_slab_mut(session, sid)
+        if slab == nil then
+            write_simple_reply(ctx, req_header, format.STATUS_NOT_FOUND, 0, 0, 0)
+            return
+        end
+
+        action.flags = ACTION_UNREGISTER_SLAB
+        action.slab_id = slab.slab_id
+        action.slab_vmo_handle = slab.vmo_handle
+        action.mapped_ptr = slab.mapped_ptr
+        action.byte_count = slab.byte_length
+
+        crypto.zero_bytes(slab as *u8, sizeof(SlabEntry) as u64)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 0, 0, 0)
+    end
+
+    function handle_map_as_memory(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext,
+        action: *DispatchAction
+    )
+        local st, file_id = resolve_confined_object(server, session as *const ClientSession, req_header.object_id)
+        if st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, st, 0, 0, 0)
+            return
+        end
+        local rec: format.DirectoryRecord
+        local rd_st: i32 = volume.get_object_record(&server.volume, file_id, &rec)
+        if rd_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, req_header, rd_st, 0, 0, 0)
+            return
+        end
+        if rec.object.kind ~= format.OBJECT_KIND_FILE then
+            write_simple_reply(ctx, req_header, format.STATUS_INVALID, 0, 0, 0)
+            return
+        end
+
+        action.flags = ACTION_MAP_AS_MEMORY_VMO
+        action.target_object_id = file_id
+        action.byte_count = rec.object.size_bytes
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        if (ctx.reply_capacity as u64) < hdr_sz + 8 then
+            write_simple_reply(ctx, req_header, format.STATUS_OUT_OF_RANGE, 0, 0, 0)
+            return
+        end
+        local pay_dst: *u8 = ((ctx.reply_buffer as usize) + (hdr_sz as usize)) as *u8
+        crypto.copy_bytes(pay_dst, &rec.object.size_bytes as *const u8, 8)
+        write_simple_reply(ctx, req_header, format.STATUS_OK, 8, 0, 0)
+        local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+        reply_hdr.object_id = file_id
+    end
+
+    function handle_unmount(
+        server: *StorageServer,
+        session: *ClientSession,
+        req_header: *const protocol.MessageHeader,
+        ctx: *RequestContext,
+        action: *DispatchAction
+    )
+        if session.root_object_id ~= format.ROOT_DIRECTORY_ID then
+            write_simple_reply(ctx, req_header, format.STATUS_ACCESS_DENIED, 0, 0, 0)
+            return
+        end
+        local st: i32 = volume.unmount_volume(&server.volume)
+        if st == format.STATUS_OK then
+            server.unmounted = 1
+            action.flags = ACTION_SHUTDOWN
+        end
+        write_simple_reply(ctx, req_header, st, 0, 0, 0)
+    end
+
+    // ========================================================================
+    // Main Storage Protocol v1 Dispatcher
+    // ========================================================================
+
+    export function handle_request(
+        server: *StorageServer,
+        ctx: *RequestContext,
+        action: *DispatchAction
+    ): i32
+        if server == nil or ctx == nil or action == nil then
+            return format.STATUS_INVALID
+        end
+        crypto.zero_bytes(action as *u8, sizeof(DispatchAction) as u64)
+        ctx.out_reply_bytes = 0
+
+        local hdr_sz: u64 = sizeof(protocol.MessageHeader) as u64
+        if ctx.reply_buffer == nil or (ctx.reply_capacity as u64) < hdr_sz then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        // 1. Validate "GSTOR001" header and framing bounds.
+        if ctx.request_buffer == nil or (ctx.request_bytes as u64) < hdr_sz then
+            write_simple_reply(ctx, nil, format.STATUS_INVALID, 0, 0, 0)
+            return format.STATUS_OK
+        end
+
+        local req_header: protocol.MessageHeader
+        crypto.copy_bytes(&req_header as *u8, ctx.request_buffer, hdr_sz)
+
+        local val_st: i32 = shim_sdk.validate_request_header(&req_header, ctx.request_bytes)
+        if val_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, &req_header, val_st, 0, 0, 0)
+            return format.STATUS_OK
+        end
+
+        // 2. Locate owning client session & verify volume is mounted.
+        local session: *ClientSession = find_session_mut(server, ctx.session_id)
+        if session == nil then
+            write_simple_reply(ctx, &req_header, format.STATUS_BAD_HANDLE, 0, 0, 0)
+            return format.STATUS_OK
+        end
+
+        if server.unmounted ~= 0 or server.volume.mounted == 0 then
+            write_simple_reply(ctx, &req_header, format.STATUS_IO_ERROR, 0, 0, 0)
+            return format.STATUS_OK
+        end
+
+        // 3. Enforce honest volume capability advertisement & session capability rights ceiling.
+        local acc_st: i32 = shim_sdk.check_operation_access(
+            req_header.operation,
+            session.rights_ceiling,
+            server.volume_capabilities
+        )
+        if acc_st ~= format.STATUS_OK then
+            write_simple_reply(ctx, &req_header, acc_st, 0, 0, 0)
+            return format.STATUS_OK
+        end
+
+        local payload_ptr: *const u8 = ((ctx.request_buffer as usize) + (hdr_sz as usize)) as *const u8
+        local payload_len: u64 = req_header.payload_bytes as u64
+        local op: u16 = req_header.operation
+
+        // 4. Dispatch Storage Protocol v1 operation.
+        if op == protocol.OPERATION_GET_VOLUME_INFO then
+            handle_get_volume_info(server, session, &req_header, ctx)
+        elseif op == protocol.OPERATION_OPEN_CHILD then
+            handle_open_child(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_CLOSE_OBJECT then
+            write_simple_reply(ctx, &req_header, format.STATUS_OK, 0, 0, 0)
+        elseif op == protocol.OPERATION_GET_OBJECT_INFO then
+            handle_get_object_info(server, session, &req_header, ctx)
+        elseif op == protocol.OPERATION_LIST_DIRECTORY then
+            handle_list_directory(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_READ_DIRECTORY_ENTRY_NAME then
+            handle_read_directory_entry_name(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_READ_BYTES then
+            handle_read_bytes(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_WRITE_BYTES then
+            handle_write_bytes(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_SET_FILE_SIZE then
+            handle_set_file_size(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_CREATE_OBJECT then
+            handle_create_object(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_DELETE_CHILD then
+            handle_delete_child(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_RENAME_CHILD then
+            handle_rename_child(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_SET_OBJECT_INFO then
+            handle_set_object_info(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_FLUSH then
+            handle_flush(server, &req_header, ctx)
+        elseif op == protocol.OPERATION_TRANSACTION_BEGIN then
+            if req_header.transaction_id ~= 0 then
+                write_simple_reply(ctx, &req_header, format.STATUS_INVALID, 0, 0, 0)
+            elseif session.active_transaction_id ~= 0 then
+                write_simple_reply(ctx, &req_header, format.STATUS_BUSY, 0, 0, 0)
+            else
+                local tx_id: u64 = 0
+                local st: i32 = volume.begin_transaction(&server.volume, &tx_id)
+                if st == format.STATUS_OK then
+                    session.active_transaction_id = tx_id
+                    write_simple_reply(ctx, &req_header, format.STATUS_OK, 0, 0, 0)
+                    local reply_hdr: *protocol.MessageHeader = ctx.reply_buffer as *protocol.MessageHeader
+                    reply_hdr.transaction_id = tx_id
+                else
+                    write_simple_reply(ctx, &req_header, st, 0, 0, 0)
+                end
+            end
+        elseif op == protocol.OPERATION_TRANSACTION_COMMIT then
+            local tx_id: u64 = req_header.transaction_id
+            if tx_id == 0 then
+                write_simple_reply(ctx, &req_header, format.STATUS_INVALID, 0, 0, 0)
+            elseif session.active_transaction_id ~= tx_id then
+                write_simple_reply(ctx, &req_header, format.STATUS_NOT_FOUND, 0, 0, 0)
+            else
+                local st: i32 = volume.commit_transaction(&server.volume, tx_id)
+                session.active_transaction_id = 0
+                write_simple_reply(ctx, &req_header, st, 0, 0, 0)
+            end
+        elseif op == protocol.OPERATION_TRANSACTION_ABORT then
+            local tx_id: u64 = req_header.transaction_id
+            if tx_id == 0 then
+                write_simple_reply(ctx, &req_header, format.STATUS_INVALID, 0, 0, 0)
+            elseif session.active_transaction_id ~= tx_id then
+                write_simple_reply(ctx, &req_header, format.STATUS_NOT_FOUND, 0, 0, 0)
+            else
+                local st: i32 = volume.abort_transaction(&server.volume, tx_id)
+                session.active_transaction_id = 0
+                write_simple_reply(ctx, &req_header, st, 0, 0, 0)
+            end
+        elseif op == protocol.OPERATION_ATTRIBUTE_GET then
+            handle_attribute_get(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_ATTRIBUTE_SET then
+            handle_attribute_set(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_ATTRIBUTE_DELETE then
+            handle_attribute_delete(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_CLONE_RANGE then
+            handle_clone_range(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_SNAPSHOT_CONTROL then
+            handle_snapshot_control(server, session, &req_header, payload_ptr, payload_len, ctx)
+        elseif op == protocol.OPERATION_VERIFY_INTEGRITY then
+            handle_verify_integrity(server, &req_header, ctx)
+        elseif op == protocol.OPERATION_DERIVE_ROOT then
+            handle_derive_root(server, session, &req_header, ctx, action)
+        elseif op == protocol.OPERATION_REGISTER_SLAB then
+            handle_register_slab(server, session, &req_header, ctx, action)
+        elseif op == protocol.OPERATION_UNREGISTER_SLAB then
+            handle_unregister_slab(session, &req_header, payload_ptr, payload_len, ctx, action)
+        elseif op == protocol.OPERATION_MAP_AS_MEMORY then
+            handle_map_as_memory(server, session, &req_header, ctx, action)
+        elseif op == protocol.OPERATION_UNMOUNT then
+            handle_unmount(server, session, &req_header, ctx, action)
+        else
+            write_simple_reply(ctx, &req_header, format.STATUS_UNSUPPORTED, 0, 0, 0)
+        end
+
+        return format.STATUS_OK
+    end
+
+end
