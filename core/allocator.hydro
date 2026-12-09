@@ -1,0 +1,2308 @@
+// user/gfs/core/allocator.hydro — GFS v1 Free-Space Allocator, Shared-Reference & Deadlist Engine
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/gfs/core/allocator.hydro -o user/gfs/core/allocator.asm
+// Plain English inside and out. Zero C-isms. Zero arbitrary limits. Dual-arch x86_64 + aarch64.
+
+import "user/gfs/core/format.hydro" as format
+import "user/gfs/core/crypto.asm" as crypto
+import "user/gfs/core/storage_io.asm" as storage_io
+import "user/gfs/core/tree.hydro" as tree
+
+// ============================================================================
+// Public Structures (layout=c, Exact Size Proofs)
+// ============================================================================
+
+export struct FreeExtent
+    block_address: u64
+    block_count:   u64
+end
+const assert(sizeof(FreeExtent) == 16)
+
+export struct PendingFreeExtent
+    block_address:      u64
+    block_count:        u64
+    retired_generation: u64
+end
+const assert(sizeof(PendingFreeExtent) == 24)
+
+export struct PinnedExtent
+    block_address: u64
+    block_count:   u64
+    pin_count:     u64
+end
+const assert(sizeof(PinnedExtent) == 24)
+
+export struct AllocatorState
+    backend:                    *storage_io.StorageBackend
+    free_by_address_root:       format.BlockPointer
+    free_by_size_root:          format.BlockPointer
+    shared_reference_root:      format.BlockPointer
+    total_blocks:               u64
+    free_blocks:                u64
+    reserved_prefix_blocks:     u64
+    current_generation:         u64
+    block_bytes:                u32
+    metadata_page_bytes:        u32
+    blocks_per_page:            u32
+    free_trees_dirty:           u32
+
+    // Growable coalesced free-extent index (strictly sorted by block_address)
+    free_extents:               *FreeExtent
+    free_extent_count:          u64
+    free_extent_capacity:       u64
+
+    // Growable generation-gated pending-free queue (Invariant P1)
+    pending_frees:              *PendingFreeExtent
+    pending_free_count:         u64
+    pending_free_capacity:      u64
+
+    // Growable pinned-extent list (live immutable VmObj views)
+    pinned_extents:             *PinnedExtent
+    pinned_extent_count:        u64
+    pinned_extent_capacity:     u64
+
+    // Growable list of on-disk pages currently owned by FreeByAddressTree + FreeBySizeTree
+    live_free_tree_pages:       *u64
+    live_free_tree_page_count:  u64
+    live_free_tree_page_cap:    u64
+    live_free_tree_generation:  u64
+end
+const assert(sizeof(AllocatorState) == 400)
+
+// ============================================================================
+// Internal Helper Structures & Constants
+// ============================================================================
+
+struct TreeWalkFrame
+    pointer:        format.BlockPointer
+    expected_level: i32
+    reserved:       u32
+end
+
+struct TreeWalkStack
+    frames:   *TreeWalkFrame
+    count:    u64
+    capacity: u64
+end
+
+struct AddressArray
+    addresses: *u64
+    count:     u64
+    capacity:  u64
+end
+
+struct BuildLevelEntry
+    minimum_key: format.TreeKey
+    pointer:     format.BlockPointer
+end
+
+struct BuildTreeRequest
+    backend:             *storage_io.StorageBackend
+    extents:             *const FreeExtent
+    page_addresses:      *const u64
+    out_root:            *format.BlockPointer
+    tree_identifier:     u64
+    generation:          u64
+    extent_count:        u64
+    leaf_count:          u64
+    metadata_page_bytes: u32
+    blocks_per_page:     u32
+    by_size_tree:        u32
+    reserved:            u32
+end
+
+const INITIAL_ARRAY_CAPACITY: u64 = 16
+const PAGE_HEADER_BYTES: u32      = 64
+const LEAF_SLOT_BYTES: u32        = 40
+const INTERNAL_ENTRY_BYTES: u32   = 104
+const FREE_ADDR_RECORD_BYTES: u64 = 48 // 40-byte LeafSlot + 8-byte u64 block_count
+const FREE_SIZE_RECORD_BYTES: u64 = 40 // 40-byte LeafSlot + 0-byte empty value
+const IO_UNSUPPORTED_ALT: i32     = -11 // storage_io.STATUS_UNSUPPORTED
+
+extern "asm" function bind_self_hooks(
+    state: *AllocatorState,
+    out_hooks: *storage_io.BlockAllocationHooks
+) = "bind_self_hooks"
+
+asm [=[
+contract bind_self_hooks
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.t0, flags
+    stack_max 0
+    stack_net 0
+end
+]=]
+
+region text
+
+    // Dual-arch portable hook binder: populates BlockAllocationHooks with
+    // allocate_extent and defer_free_extent addresses for zero-cycle CoW B+Tree calls.
+    asm [=[
+align 4
+bind_self_hooks:
+    do
+        let state @ abi.arg0, hooks @ abi.arg1, fn_ptr @ abi.t0
+        if hooks == 0 then
+            ret
+        end
+        mem64[hooks + storage_io.BlockAllocationHooks.context] = state
+        addr @fn_ptr, allocate_extent
+        mem64[hooks + storage_io.BlockAllocationHooks.allocate_blocks_fn] = fn_ptr
+        addr @fn_ptr, defer_free_extent
+        mem64[hooks + storage_io.BlockAllocationHooks.retire_blocks_fn] = fn_ptr
+        fn_ptr = 0
+        mem64[hooks + storage_io.BlockAllocationHooks.reserved] = fn_ptr
+        ret
+    end
+]=]
+
+    // ========================================================================
+    // Arithmetic, Pointer & Page Helpers (Zero Runtime `/`)
+    // ========================================================================
+
+    function divide_u64(dividend: u64, divisor: u64): (u64, u64)
+        if divisor == 0 then
+            return 0, 0
+        end
+        local quotient: u64 = 0
+        local remainder: u64 = 0
+        local one: u64 = 1
+        local bit: u32 = 64
+        while bit > 0 do
+            bit -= 1
+            remainder = (remainder << 1) | ((dividend >> (bit as u64)) & one)
+            if remainder >= divisor then
+                remainder -= divisor
+                quotient = quotient | (one << (bit as u64))
+            end
+        end
+        return quotient, remainder
+    end
+
+    function ceil_div_u64(dividend: u64, divisor: u64): u64
+        if dividend == 0 or divisor == 0 then
+            return 0
+        end
+        local q, _ = divide_u64(dividend - 1, divisor)
+        return q + 1
+    end
+
+    function copy_pointer(destination: *format.BlockPointer, source: *const format.BlockPointer)
+        crypto.copy_bytes(destination as *u8, source as *const u8, sizeof(format.BlockPointer) as u64)
+    end
+
+    function zero_pointer(destination: *format.BlockPointer)
+        crypto.zero_bytes(destination as *u8, sizeof(format.BlockPointer) as u64)
+    end
+
+    function copy_key(destination: *format.TreeKey, source: *const format.TreeKey)
+        crypto.copy_bytes(destination as *u8, source as *const u8, sizeof(format.TreeKey) as u64)
+    end
+
+    function page_header_mut(page: *u8): *format.TreePageHeader
+        return page as *format.TreePageHeader
+    end
+
+    function page_header_const(page: *const u8): *const format.TreePageHeader
+        return page as *const format.TreePageHeader
+    end
+
+    function leaf_slot_mut(page: *u8, index: u32): *format.LeafSlot
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (LEAF_SLOT_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *format.LeafSlot
+    end
+
+    function leaf_slot_const(page: *const u8, index: u32): *const format.LeafSlot
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (LEAF_SLOT_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *const format.LeafSlot
+    end
+
+    function internal_entry_mut(page: *u8, index: u32): *format.InternalEntry
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (INTERNAL_ENTRY_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *format.InternalEntry
+    end
+
+    function internal_entry_const(page: *const u8, index: u32): *const format.InternalEntry
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (INTERNAL_ENTRY_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *const format.InternalEntry
+    end
+
+    function page_bytes_mut(page: *u8, byte_offset: u64): *u8
+        return ((page as usize) + (byte_offset as usize)) as *u8
+    end
+
+    function page_bytes_const(page: *const u8, byte_offset: u64): *const u8
+        return ((page as usize) + (byte_offset as usize)) as *const u8
+    end
+
+    function compute_reserved_prefix(blocks_per_page: u32): u64
+        local prefix: u64 = 4
+        if (blocks_per_page as u64) > prefix then
+            prefix = blocks_per_page as u64
+        end
+        return prefix
+    end
+
+    function is_valid_allocatable_range(state: *const AllocatorState, block_address: u64, block_count: u64): bool
+        if block_count == 0 then
+            return false
+        end
+        if block_address < state.reserved_prefix_blocks then
+            return false
+        end
+        local end_address: u64 = block_address + block_count
+        if end_address < block_address then
+            return false
+        end
+        if end_address > state.total_blocks - 1 then
+            return false
+        end
+        return true
+    end
+
+    function build_tree_context(
+        state: *AllocatorState,
+        hooks: *storage_io.BlockAllocationHooks,
+        tree_identifier: u64,
+        out_context: *tree.TreeContext
+    )
+        out_context.backend = state.backend
+        out_context.allocator = hooks
+        out_context.tree_identifier = tree_identifier
+        out_context.generation = state.current_generation
+        out_context.block_bytes = state.block_bytes
+        out_context.metadata_page_bytes = state.metadata_page_bytes
+        out_context.blocks_per_page = state.blocks_per_page
+        out_context.reserved = 0
+    end
+
+    function build_read_tree_context(
+        state: *const AllocatorState,
+        tree_identifier: u64,
+        out_context: *tree.TreeContext
+    )
+        out_context.backend = state.backend
+        out_context.allocator = nil
+        out_context.tree_identifier = tree_identifier
+        out_context.generation = state.current_generation
+        out_context.block_bytes = state.block_bytes
+        out_context.metadata_page_bytes = state.metadata_page_bytes
+        out_context.blocks_per_page = state.blocks_per_page
+        out_context.reserved = 0
+    end
+
+    // ========================================================================
+    // Dynamic Growable Arrays (Zero Arbitrary Limits)
+    // ========================================================================
+
+    function address_array_init(list: *AddressArray)
+        list.addresses = nil
+        list.count = 0
+        list.capacity = 0
+    end
+
+    function address_array_free(backend: *const storage_io.StorageBackend, list: *AddressArray)
+        if list.addresses ~= nil and list.capacity > 0 then
+            storage_io.free_memory(backend, list.addresses as *u8, list.capacity * 8)
+        end
+        list.addresses = nil
+        list.count = 0
+        list.capacity = 0
+    end
+
+    function address_array_push(backend: *const storage_io.StorageBackend, list: *AddressArray, value: u64): i32
+        if list.count == list.capacity then
+            local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+            if list.capacity > 0 then
+                new_cap = list.capacity * 2
+            end
+            local raw: *u8 = storage_io.allocate_memory(backend, new_cap * 8)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if list.addresses ~= nil and list.count > 0 then
+                crypto.copy_bytes(raw, list.addresses as *const u8, list.count * 8)
+                storage_io.free_memory(backend, list.addresses as *u8, list.capacity * 8)
+            end
+            list.addresses = raw as *u64
+            list.capacity = new_cap
+        end
+        list.addresses[list.count] = value
+        list.count += 1
+        return format.STATUS_OK
+    end
+
+    function push_live_free_tree_page(state: *AllocatorState, block_address: u64): i32
+        if state.live_free_tree_page_count == state.live_free_tree_page_cap then
+            local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+            if state.live_free_tree_page_cap > 0 then
+                new_cap = state.live_free_tree_page_cap * 2
+            end
+            local raw: *u8 = storage_io.allocate_memory(state.backend, new_cap * 8)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if state.live_free_tree_pages ~= nil and state.live_free_tree_page_count > 0 then
+                crypto.copy_bytes(raw, state.live_free_tree_pages as *const u8, state.live_free_tree_page_count * 8)
+                storage_io.free_memory(state.backend, state.live_free_tree_pages as *u8, state.live_free_tree_page_cap * 8)
+            end
+            state.live_free_tree_pages = raw as *u64
+            state.live_free_tree_page_cap = new_cap
+        end
+        state.live_free_tree_pages[state.live_free_tree_page_count] = block_address
+        state.live_free_tree_page_count += 1
+        return format.STATUS_OK
+    end
+
+    function ensure_free_extent_capacity(state: *AllocatorState, needed: u64): i32
+        if needed <= state.free_extent_capacity then
+            return format.STATUS_OK
+        end
+        local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+        if state.free_extent_capacity > 0 then
+            new_cap = state.free_extent_capacity * 2
+        end
+        while new_cap < needed do
+            new_cap = new_cap * 2
+        end
+        local elem_bytes: u64 = sizeof(FreeExtent) as u64
+        local raw: *u8 = storage_io.allocate_memory(state.backend, new_cap * elem_bytes)
+        if raw == nil then
+            return format.STATUS_NO_MEMORY
+        end
+        if state.free_extents ~= nil and state.free_extent_count > 0 then
+            crypto.copy_bytes(raw, state.free_extents as *const u8, state.free_extent_count * elem_bytes)
+            storage_io.free_memory(state.backend, state.free_extents as *u8, state.free_extent_capacity * elem_bytes)
+        end
+        state.free_extents = raw as *FreeExtent
+        state.free_extent_capacity = new_cap
+        return format.STATUS_OK
+    end
+
+    function walk_stack_init(stack: *TreeWalkStack)
+        stack.frames = nil
+        stack.count = 0
+        stack.capacity = 0
+    end
+
+    function walk_stack_free(backend: *const storage_io.StorageBackend, stack: *TreeWalkStack)
+        if stack.frames ~= nil and stack.capacity > 0 then
+            storage_io.free_memory(backend, stack.frames as *u8, stack.capacity * (sizeof(TreeWalkFrame) as u64))
+        end
+        stack.frames = nil
+        stack.count = 0
+        stack.capacity = 0
+    end
+
+    function walk_stack_push(
+        backend: *const storage_io.StorageBackend,
+        stack: *TreeWalkStack,
+        pointer: *const format.BlockPointer,
+        expected_level: i32
+    ): i32
+        if stack.count == stack.capacity then
+            local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+            if stack.capacity > 0 then
+                new_cap = stack.capacity * 2
+            end
+            local frame_bytes: u64 = sizeof(TreeWalkFrame) as u64
+            local raw: *u8 = storage_io.allocate_memory(backend, new_cap * frame_bytes)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if stack.frames ~= nil and stack.count > 0 then
+                crypto.copy_bytes(raw, stack.frames as *const u8, stack.count * frame_bytes)
+                storage_io.free_memory(backend, stack.frames as *u8, stack.capacity * frame_bytes)
+            end
+            stack.frames = raw as *TreeWalkFrame
+            stack.capacity = new_cap
+        end
+        local dst: *TreeWalkFrame = &stack.frames[stack.count]
+        copy_pointer(&dst.pointer, pointer)
+        dst.expected_level = expected_level
+        dst.reserved = 0
+        stack.count += 1
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Coalesced In-Memory Free-Extent Index Helpers
+    // ========================================================================
+
+    // Binary search returning first index where free_extents[index].block_address >= block_address.
+    function find_free_extent_slot(state: *const AllocatorState, block_address: u64): u64
+        local low: u64 = 0
+        local high: u64 = state.free_extent_count
+        while low < high do
+            local mid: u64 = low + ((high - low) >> 1)
+            if state.free_extents[mid].block_address < block_address then
+                low = mid + 1
+            else
+                high = mid
+            end
+        end
+        return low
+    end
+
+    // Inserts [block_address .. block_address + block_count) into sorted free_extents,
+    // coalescing with both left and right neighbors. Rejects overlaps with STATUS_CORRUPT.
+    function insert_free_extent_coalesced(state: *AllocatorState, block_address: u64, block_count: u64): i32
+        if not is_valid_allocatable_range(state as *const AllocatorState, block_address, block_count) then
+            return format.STATUS_INVALID
+        end
+
+        local end_address: u64 = block_address + block_count
+        local idx: u64 = find_free_extent_slot(state as *const AllocatorState, block_address)
+
+        local merge_left: bool = false
+        if idx > 0 then
+            local left: *const FreeExtent = &state.free_extents[idx - 1]
+            local left_end: u64 = left.block_address + left.block_count
+            if left_end > block_address then
+                return format.STATUS_CORRUPT
+            end
+            if left_end == block_address then
+                merge_left = true
+            end
+        end
+
+        local merge_right: bool = false
+        if idx < state.free_extent_count then
+            local right: *const FreeExtent = &state.free_extents[idx]
+            if end_address > right.block_address then
+                return format.STATUS_CORRUPT
+            end
+            if end_address == right.block_address then
+                merge_right = true
+            end
+        end
+
+        if merge_left and merge_right then
+            local left: *FreeExtent = &state.free_extents[idx - 1]
+            local right: *const FreeExtent = &state.free_extents[idx]
+            left.block_count = left.block_count + block_count + right.block_count
+            local move_idx: u64 = idx
+            while move_idx + 1 < state.free_extent_count do
+                state.free_extents[move_idx].block_address = state.free_extents[move_idx + 1].block_address
+                state.free_extents[move_idx].block_count = state.free_extents[move_idx + 1].block_count
+                move_idx += 1
+            end
+            state.free_extent_count -= 1
+        elseif merge_left then
+            state.free_extents[idx - 1].block_count += block_count
+        elseif merge_right then
+            state.free_extents[idx].block_address = block_address
+            state.free_extents[idx].block_count += block_count
+        else
+            local grow_status: i32 = ensure_free_extent_capacity(state, state.free_extent_count + 1)
+            if grow_status ~= format.STATUS_OK then
+                return grow_status
+            end
+            local move_idx: u64 = state.free_extent_count
+            while move_idx > idx do
+                state.free_extents[move_idx].block_address = state.free_extents[move_idx - 1].block_address
+                state.free_extents[move_idx].block_count = state.free_extents[move_idx - 1].block_count
+                move_idx -= 1
+            end
+            state.free_extents[idx].block_address = block_address
+            state.free_extents[idx].block_count = block_count
+            state.free_extent_count += 1
+        end
+
+        state.free_blocks += block_count
+        state.free_trees_dirty = 1
+        return format.STATUS_OK
+    end
+
+    // Carves a single metadata page (blocks_per_page blocks) for FreeByAddressTree / FreeBySizeTree.
+    // Prefers the lowest-address extent with block_count > blocks_per_page so free_extent_count stays stable.
+    function carve_free_tree_page(state: *AllocatorState, out_block_address: *u64): i32
+        local page_blocks: u64 = state.blocks_per_page as u64
+        local chosen_found: bool = false
+        local chosen_idx: u64 = 0
+
+        local idx: u64 = 0
+        while idx < state.free_extent_count do
+            if state.free_extents[idx].block_count > page_blocks then
+                chosen_idx = idx
+                chosen_found = true
+                break
+            end
+            idx += 1
+        end
+
+        if not chosen_found then
+            idx = 0
+            while idx < state.free_extent_count do
+                if state.free_extents[idx].block_count == page_blocks then
+                    chosen_idx = idx
+                    chosen_found = true
+                    break
+                end
+                idx += 1
+            end
+        end
+
+        if not chosen_found then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local addr: u64 = state.free_extents[chosen_idx].block_address
+        if state.free_extents[chosen_idx].block_count == page_blocks then
+            local move_idx: u64 = chosen_idx
+            while move_idx + 1 < state.free_extent_count do
+                state.free_extents[move_idx].block_address = state.free_extents[move_idx + 1].block_address
+                state.free_extents[move_idx].block_count = state.free_extents[move_idx + 1].block_count
+                move_idx += 1
+            end
+            state.free_extent_count -= 1
+        else
+            state.free_extents[chosen_idx].block_address += page_blocks
+            state.free_extents[chosen_idx].block_count -= page_blocks
+        end
+
+        state.free_blocks -= page_blocks
+        out_block_address.* = addr
+        return format.STATUS_OK
+    end
+
+    function restore_carved_pages(state: *AllocatorState, carved: *const AddressArray)
+        local page_blocks: u64 = state.blocks_per_page as u64
+        local idx: u64 = carved.count
+        while idx > 0 do
+            idx -= 1
+            insert_free_extent_coalesced(state, carved.addresses[idx], page_blocks)
+        end
+    end
+
+    // ========================================================================
+    // Iterative Heapsort for FreeBySizeTree: (block_count ASC, block_address ASC)
+    // ========================================================================
+
+    function extent_size_less(left: *const FreeExtent, right: *const FreeExtent): bool
+        if left.block_count < right.block_count then
+            return true
+        elseif left.block_count > right.block_count then
+            return false
+        end
+        return left.block_address < right.block_address
+    end
+
+    function swap_extents(array: *FreeExtent, a: u64, b: u64)
+        local tmp_addr: u64 = array[a].block_address
+        local tmp_count: u64 = array[a].block_count
+        array[a].block_address = array[b].block_address
+        array[a].block_count = array[b].block_count
+        array[b].block_address = tmp_addr
+        array[b].block_count = tmp_count
+    end
+
+    function sift_down_extents(array: *FreeExtent, root_start: u64, heap_len: u64)
+        local root: u64 = root_start
+        while true do
+            local left: u64 = (root << 1) + 1
+            if left >= heap_len then
+                break
+            end
+            local largest: u64 = root
+            if extent_size_less(&array[largest], &array[left]) then
+                largest = left
+            end
+            local right: u64 = left + 1
+            if right < heap_len and extent_size_less(&array[largest], &array[right]) then
+                largest = right
+            end
+            if largest == root then
+                break
+            end
+            swap_extents(array, root, largest)
+            root = largest
+        end
+    end
+
+    function sort_extents_by_size(array: *FreeExtent, count: u64)
+        if count <= 1 then
+            return
+        end
+        local start: u64 = count >> 1
+        while start > 0 do
+            start -= 1
+            sift_down_extents(array, start, count)
+        end
+        local end_idx: u64 = count
+        while end_idx > 1 do
+            end_idx -= 1
+            swap_extents(array, 0, end_idx)
+            sift_down_extents(array, 0, end_idx)
+        end
+    end
+
+    // ========================================================================
+    // Bottom-Up Merkle B+Tree Materialization (Exact Page Count, Zero Recursion)
+    // ========================================================================
+
+    function compute_tree_pages_for_leaves(leaf_count: u64, internal_cap: u64): u64
+        if leaf_count == 0 then
+            return 0
+        end
+        local total: u64 = leaf_count
+        local level_count: u64 = leaf_count
+        while level_count > 1 do
+            level_count = ceil_div_u64(level_count, internal_cap)
+            total += level_count
+        end
+        return total
+    end
+
+    function seal_and_write_tree_page(
+        backend: *const storage_io.StorageBackend,
+        page_buffer: *u8,
+        block_address: u64,
+        blocks_per_page: u32,
+        metadata_page_bytes: u32,
+        out_pointer: *format.BlockPointer
+    ): i32
+        local page_bytes: u64 = metadata_page_bytes as u64
+        local header: *format.TreePageHeader = page_header_mut(page_buffer)
+        format.write_tree_page_magic(page_buffer)
+        header.self_block_address = block_address
+        header.key_slot = 0
+        header.page_flags = 0
+        header.reserved0 = 0
+        header.reserved1 = 0
+
+        zero_pointer(out_pointer)
+        out_pointer.block_address = block_address
+        out_pointer.birth_generation = header.generation
+        out_pointer.logical_bytes = page_bytes
+        out_pointer.stored_bytes = page_bytes
+        out_pointer.key_slot = 0
+        out_pointer.flags = format.POINTER_FLAG_METADATA
+        out_pointer.checksum_kind = format.CHECKSUM_BLAKE3_256
+        out_pointer.compression_kind = format.COMPRESSION_NONE
+        out_pointer.reserved = 0
+        crypto.hash_blake3_256(page_buffer as *const u8, page_bytes, &out_pointer.digest[0])
+
+        return storage_io.write_blocks(
+            backend,
+            block_address,
+            blocks_per_page as u64,
+            page_buffer as *const u8,
+            storage_io.WRITE_FLAG_NONE
+        )
+    end
+
+    function build_bottom_up_free_tree(request: *const BuildTreeRequest): i32
+        local page_bytes: u32 = request.metadata_page_bytes
+        local page_bytes_u64: u64 = page_bytes as u64
+        local usable_bytes: u64 = (page_bytes - PAGE_HEADER_BYTES) as u64
+        local internal_cap, _ = divide_u64(usable_bytes, INTERNAL_ENTRY_BYTES as u64)
+
+        local page_buf: *u8 = storage_io.allocate_memory(request.backend, page_bytes_u64)
+        if page_buf == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local level_entry_bytes: u64 = sizeof(BuildLevelEntry) as u64
+        local current_cap: u64 = request.leaf_count
+        local current_level: *BuildLevelEntry = storage_io.allocate_memory(request.backend, current_cap * level_entry_bytes) as *BuildLevelEntry
+        if current_level == nil then
+            storage_io.free_memory(request.backend, page_buf, page_bytes_u64)
+            return format.STATUS_NO_MEMORY
+        end
+
+        local base_records, extra_records = divide_u64(request.extent_count, request.leaf_count)
+        local page_cursor: u64 = 0
+        local rec_cursor: u64 = 0
+        local leaf_idx: u64 = 0
+        local op_status: i32 = format.STATUS_OK
+
+        // Level 0: Pack sorted extents directly into leaf pages.
+        while leaf_idx < request.leaf_count do
+            local slice_count: u64 = base_records
+            if leaf_idx < extra_records then
+                slice_count += 1
+            end
+
+            crypto.zero_bytes(page_buf, page_bytes_u64)
+            local header: *format.TreePageHeader = page_header_mut(page_buf)
+            header.generation = request.generation
+            header.tree_identifier = request.tree_identifier
+            header.entry_count = 0
+            header.free_start_offset = PAGE_HEADER_BYTES
+            header.free_end_offset = page_bytes
+            header.reclaimable_free_bytes = page_bytes - PAGE_HEADER_BYTES
+            header.level = 0
+
+            local local_i: u64 = 0
+            while local_i < slice_count do
+                local ext: *const FreeExtent = &request.extents[rec_cursor + local_i]
+                local key: format.TreeKey
+                key.collision_sequence = 0
+                key.flags = 0
+                key.reserved = 0
+                local value_offset: u32 = header.free_end_offset
+                local value_bytes: u32 = 0
+
+                if request.by_size_tree == 0 then
+                    key.primary_key = ext.block_address
+                    key.secondary_key = 0
+                    key.record_kind = format.RECORD_FREE_BY_ADDRESS
+                    value_bytes = 8
+                    value_offset = header.free_end_offset - 8
+                    local count_val: u64 = ext.block_count
+                    crypto.copy_bytes(page_bytes_mut(page_buf, value_offset as u64), &count_val as *const u8, 8)
+                    header.free_end_offset = value_offset
+                else
+                    key.primary_key = ext.block_count
+                    key.secondary_key = ext.block_address
+                    key.record_kind = format.RECORD_FREE_BY_SIZE
+                end
+
+                local slot: *format.LeafSlot = leaf_slot_mut(page_buf, header.entry_count)
+                copy_key(&slot.key, &key)
+                slot.value_offset = value_offset
+                slot.value_bytes = value_bytes
+                slot.value_flags = 0
+                slot.reserved = 0
+                header.entry_count += 1
+                header.free_start_offset += LEAF_SLOT_BYTES
+                header.reclaimable_free_bytes = header.free_end_offset - header.free_start_offset
+                local_i += 1
+            end
+
+            local leaf_addr: u64 = request.page_addresses[page_cursor]
+            local dst_entry: *BuildLevelEntry = &current_level[leaf_idx]
+            local first_slot: *const format.LeafSlot = leaf_slot_const(page_buf as *const u8, 0)
+            copy_key(&dst_entry.minimum_key, &first_slot.key)
+
+            op_status = seal_and_write_tree_page(
+                request.backend,
+                page_buf,
+                leaf_addr,
+                request.blocks_per_page,
+                page_bytes,
+                &dst_entry.pointer
+            )
+            if op_status ~= format.STATUS_OK then
+                break
+            end
+
+            page_cursor += 1
+            rec_cursor += slice_count
+            leaf_idx += 1
+        end
+
+        // Levels 1+: Build balanced internal index layers up to a single root.
+        local current_count: u64 = request.leaf_count
+        local level: u8 = 1
+        while op_status == format.STATUS_OK and current_count > 1 do
+            local parent_count: u64 = ceil_div_u64(current_count, internal_cap)
+            local next_level: *BuildLevelEntry = storage_io.allocate_memory(request.backend, parent_count * level_entry_bytes) as *BuildLevelEntry
+            if next_level == nil then
+                op_status = format.STATUS_NO_MEMORY
+                break
+            end
+
+            local base_children, extra_children = divide_u64(current_count, parent_count)
+            local child_cursor: u64 = 0
+            local parent_idx: u64 = 0
+
+            while parent_idx < parent_count do
+                local child_slice: u64 = base_children
+                if parent_idx < extra_children then
+                    child_slice += 1
+                end
+
+                crypto.zero_bytes(page_buf, page_bytes_u64)
+                local header: *format.TreePageHeader = page_header_mut(page_buf)
+                header.generation = request.generation
+                header.tree_identifier = request.tree_identifier
+                header.entry_count = 0
+                header.free_start_offset = PAGE_HEADER_BYTES
+                header.free_end_offset = page_bytes
+                header.reclaimable_free_bytes = page_bytes - PAGE_HEADER_BYTES
+                header.level = level
+
+                local c_i: u64 = 0
+                while c_i < child_slice do
+                    local child_src: *const BuildLevelEntry = &current_level[child_cursor + c_i]
+                    local entry: *format.InternalEntry = internal_entry_mut(page_buf, header.entry_count)
+                    copy_key(&entry.minimum_key, &child_src.minimum_key)
+                    copy_pointer(&entry.child, &child_src.pointer)
+                    header.entry_count += 1
+                    header.free_start_offset += INTERNAL_ENTRY_BYTES
+                    header.reclaimable_free_bytes = header.free_end_offset - header.free_start_offset
+                    c_i += 1
+                end
+
+                local node_addr: u64 = request.page_addresses[page_cursor]
+                local dst_parent: *BuildLevelEntry = &next_level[parent_idx]
+                local first_entry: *const format.InternalEntry = internal_entry_const(page_buf as *const u8, 0)
+                copy_key(&dst_parent.minimum_key, &first_entry.minimum_key)
+
+                op_status = seal_and_write_tree_page(
+                    request.backend,
+                    page_buf,
+                    node_addr,
+                    request.blocks_per_page,
+                    page_bytes,
+                    &dst_parent.pointer
+                )
+                if op_status ~= format.STATUS_OK then
+                    break
+                end
+
+                page_cursor += 1
+                child_cursor += child_slice
+                parent_idx += 1
+            end
+
+            storage_io.free_memory(request.backend, current_level as *u8, current_cap * level_entry_bytes)
+            current_level = next_level
+            current_cap = parent_count
+            current_count = parent_count
+            level += 1
+        end
+
+        if op_status == format.STATUS_OK then
+            copy_pointer(request.out_root, &current_level[0].pointer)
+        end
+
+        storage_io.free_memory(request.backend, current_level as *u8, current_cap * level_entry_bytes)
+        storage_io.free_memory(request.backend, page_buf, page_bytes_u64)
+        return op_status
+    end
+
+    // ========================================================================
+    // Verified On-Disk Tree Page Reader (Used by load_allocator & audit_free_trees)
+    // ========================================================================
+
+    function read_and_verify_free_page(
+        state: *const AllocatorState,
+        tree_identifier: u64,
+        pointer: *const format.BlockPointer,
+        expected_level: i32,
+        page_buffer: *u8
+    ): i32
+        if pointer.block_address == 0 then
+            return format.STATUS_CORRUPT
+        end
+        if (pointer.flags & format.POINTER_FLAG_METADATA) == 0 or (pointer.flags & format.POINTER_FLAG_ENCRYPTED) ~= 0 then
+            return format.STATUS_CORRUPT
+        end
+        if pointer.checksum_kind ~= format.CHECKSUM_BLAKE3_256 or pointer.compression_kind ~= format.COMPRESSION_NONE then
+            return format.STATUS_CORRUPT
+        end
+        local page_bytes: u64 = state.metadata_page_bytes as u64
+        if pointer.logical_bytes ~= page_bytes or pointer.stored_bytes ~= page_bytes then
+            return format.STATUS_CORRUPT
+        end
+        if pointer.key_slot ~= 0 or pointer.reserved ~= 0 then
+            return format.STATUS_CORRUPT
+        end
+
+        local read_status: i32 = storage_io.read_blocks(
+            state.backend,
+            pointer.block_address,
+            state.blocks_per_page as u64,
+            page_buffer
+        )
+        if read_status ~= format.STATUS_OK then
+            return read_status
+        end
+
+        local actual_digest: [32]u8
+        crypto.hash_blake3_256(page_buffer as *const u8, page_bytes, &actual_digest[0])
+        if not crypto.bytes_equal_constant_time(&actual_digest[0], &pointer.digest[0], 32) then
+            return format.STATUS_CORRUPT
+        end
+        if not format.check_tree_page_magic(page_buffer as *const u8) then
+            return format.STATUS_CORRUPT
+        end
+
+        local header: *const format.TreePageHeader = page_header_const(page_buffer as *const u8)
+        if header.generation ~= pointer.birth_generation then
+            return format.STATUS_CORRUPT
+        end
+        if header.self_block_address ~= pointer.block_address then
+            return format.STATUS_CORRUPT
+        end
+        if header.tree_identifier ~= tree_identifier then
+            return format.STATUS_CORRUPT
+        end
+        if header.key_slot ~= 0 or header.page_flags ~= 0 or header.reserved0 ~= 0 or header.reserved1 ~= 0 then
+            return format.STATUS_CORRUPT
+        end
+        if expected_level >= 0 and (header.level as i32) ~= expected_level then
+            return format.STATUS_CORRUPT
+        end
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Pinning Range Overlap Check
+    // ========================================================================
+
+    function is_range_pinned(state: *const AllocatorState, block_address: u64, block_count: u64): bool
+        local end_address: u64 = block_address + block_count
+        local idx: u64 = 0
+        while idx < state.pinned_extent_count do
+            local entry: *const PinnedExtent = &state.pinned_extents[idx]
+            if entry.pin_count > 0 then
+                local pin_end: u64 = entry.block_address + entry.block_count
+                if block_address < pin_end and entry.block_address < end_address then
+                    return true
+                end
+            end
+            idx += 1
+        end
+        return false
+    end
+
+    // ========================================================================
+    // Exported Operation 1: get_allocation_hooks
+    // ========================================================================
+
+    export function get_allocation_hooks(
+        state: *AllocatorState,
+        out_hooks: *storage_io.BlockAllocationHooks
+    )
+        bind_self_hooks(state, out_hooks)
+    end
+
+    // ========================================================================
+    // Exported Operation 2: destroy_allocator (Zero Memory Leaks)
+    // ========================================================================
+
+    export function destroy_allocator(state: *AllocatorState)
+        if state == nil then
+            return
+        end
+        local backend: *const storage_io.StorageBackend = state.backend
+        if backend ~= nil then
+            if state.free_extents ~= nil and state.free_extent_capacity > 0 then
+                storage_io.free_memory(backend, state.free_extents as *u8, state.free_extent_capacity * (sizeof(FreeExtent) as u64))
+            end
+            if state.pending_frees ~= nil and state.pending_free_capacity > 0 then
+                storage_io.free_memory(backend, state.pending_frees as *u8, state.pending_free_capacity * (sizeof(PendingFreeExtent) as u64))
+            end
+            if state.pinned_extents ~= nil and state.pinned_extent_capacity > 0 then
+                storage_io.free_memory(backend, state.pinned_extents as *u8, state.pinned_extent_capacity * (sizeof(PinnedExtent) as u64))
+            end
+            if state.live_free_tree_pages ~= nil and state.live_free_tree_page_cap > 0 then
+                storage_io.free_memory(backend, state.live_free_tree_pages as *u8, state.live_free_tree_page_cap * 8)
+            end
+        end
+        state.free_extents = nil
+        state.free_extent_count = 0
+        state.free_extent_capacity = 0
+        state.pending_frees = nil
+        state.pending_free_count = 0
+        state.pending_free_capacity = 0
+        state.pinned_extents = nil
+        state.pinned_extent_count = 0
+        state.pinned_extent_capacity = 0
+        state.live_free_tree_pages = nil
+        state.live_free_tree_page_count = 0
+        state.live_free_tree_page_cap = 0
+    end
+
+    // ========================================================================
+    // Exported Operation 3: finalize_checkpoint (Zero Stranded Blocks!)
+    // ========================================================================
+
+    export function finalize_checkpoint(state: *AllocatorState): i32
+        if state == nil or state.backend == nil then
+            return format.STATUS_INVALID
+        end
+
+        if state.free_trees_dirty == 0 and state.live_free_tree_generation == state.current_generation then
+            return format.STATUS_OK
+        end
+
+        local page_blocks: u64 = state.blocks_per_page as u64
+
+        // Step 1: Account for previously materialized FreeByAddressTree + FreeBySizeTree pages.
+        // Same-generation uncommitted pages return directly to free_extents; earlier committed
+        // checkpoint pages MUST retire to pending_frees at current_generation (Invariant P1!).
+        if state.live_free_tree_page_count > 0 then
+            local idx: u64 = 0
+            while idx < state.live_free_tree_page_count do
+                local old_addr: u64 = state.live_free_tree_pages[idx]
+                local step_status: i32 = format.STATUS_OK
+                if state.live_free_tree_generation == state.current_generation then
+                    step_status = insert_free_extent_coalesced(state, old_addr, page_blocks)
+                else
+                    step_status = defer_free_extent(state, old_addr, page_blocks)
+                end
+                if step_status ~= format.STATUS_OK then
+                    // Keep remaining unprocessed live pages intact on failure.
+                    local rem_idx: u64 = 0
+                    while idx + rem_idx < state.live_free_tree_page_count do
+                        state.live_free_tree_pages[rem_idx] = state.live_free_tree_pages[idx + rem_idx]
+                        rem_idx += 1
+                    end
+                    state.live_free_tree_page_count = rem_idx
+                    return step_status
+                end
+                idx += 1
+            end
+            state.live_free_tree_page_count = 0
+        end
+
+        // Empty free space: both trees have empty roots.
+        if state.free_extent_count == 0 then
+            zero_pointer(&state.free_by_address_root)
+            zero_pointer(&state.free_by_size_root)
+            state.live_free_tree_generation = state.current_generation
+            state.free_trees_dirty = 0
+            return format.STATUS_OK
+        end
+
+        // Step 2: Exact fixed-point page carving for both trees (zero stranded pages!).
+        local usable_bytes: u64 = (state.metadata_page_bytes - PAGE_HEADER_BYTES) as u64
+        local leaf_cap_addr, _ = divide_u64(usable_bytes, FREE_ADDR_RECORD_BYTES)
+        local leaf_cap_size, _ = divide_u64(usable_bytes, FREE_SIZE_RECORD_BYTES)
+        local internal_cap, _  = divide_u64(usable_bytes, INTERNAL_ENTRY_BYTES as u64)
+
+        local carved: AddressArray
+        address_array_init(&carved)
+
+        local chosen_leaves_addr: u64 = 0
+        local chosen_leaves_size: u64 = 0
+        local chosen_pages_addr: u64 = 0
+        local chosen_pages_size: u64 = 0
+        local carve_status: i32 = format.STATUS_OK
+
+        while true do
+            local extent_count: u64 = state.free_extent_count
+            if extent_count == 0 then
+                // Free space was non-zero but <= 2 * blocks_per_page (cannot host free trees).
+                carve_status = format.STATUS_OUT_OF_RANGE
+                break
+            end
+
+            local min_la: u64 = ceil_div_u64(extent_count, leaf_cap_addr)
+            local min_ls: u64 = ceil_div_u64(extent_count, leaf_cap_size)
+            local min_pa: u64 = compute_tree_pages_for_leaves(min_la, internal_cap)
+            local min_ps: u64 = compute_tree_pages_for_leaves(min_ls, internal_cap)
+            local min_total: u64 = min_pa + min_ps
+
+            if carved.count < min_total then
+                local new_page_addr: u64 = 0
+                local c_st: i32 = carve_free_tree_page(state, &new_page_addr)
+                if c_st ~= format.STATUS_OK then
+                    carve_status = c_st
+                    break
+                end
+                local p_st: i32 = address_array_push(state.backend, &carved, new_page_addr)
+                if p_st ~= format.STATUS_OK then
+                    insert_free_extent_coalesced(state, new_page_addr, page_blocks)
+                    carve_status = p_st
+                    break
+                end
+            elseif carved.count == min_total then
+                chosen_leaves_addr = min_la
+                chosen_leaves_size = min_ls
+                chosen_pages_addr = min_pa
+                chosen_pages_size = min_ps
+                break
+            else
+                // Rare boundary: carving an exact-page extent dropped extent_count across a leaf boundary.
+                // Adjust leaf counts upward within [min..extent_count] to absorb exact carved.count.
+                local la: u64 = min_la
+                local ls: u64 = min_ls
+                local pa: u64 = min_pa
+                local ps: u64 = min_ps
+                local sentinel: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                while pa + ps < carved.count do
+                    local remaining: u64 = carved.count - (pa + ps)
+                    local da: u64 = sentinel
+                    if la < extent_count then
+                        da = compute_tree_pages_for_leaves(la + 1, internal_cap) - pa
+                    end
+                    local ds: u64 = sentinel
+                    if ls < extent_count then
+                        ds = compute_tree_pages_for_leaves(ls + 1, internal_cap) - ps
+                    end
+                    if da <= remaining and da <= ds then
+                        la += 1
+                        pa += da
+                    elseif ds <= remaining then
+                        ls += 1
+                        ps += ds
+                    else
+                        break
+                    end
+                end
+
+                if pa + ps == carved.count then
+                    chosen_leaves_addr = la
+                    chosen_leaves_size = ls
+                    chosen_pages_addr = pa
+                    chosen_pages_size = ps
+                    break
+                end
+
+                // Bridge odd parity gap (e.g. carved == 3 with pa == 1, ps == 1) by carving 1 more page.
+                local bridge_addr: u64 = 0
+                local b_st: i32 = carve_free_tree_page(state, &bridge_addr)
+                if b_st ~= format.STATUS_OK then
+                    carve_status = b_st
+                    break
+                end
+                local pb_st: i32 = address_array_push(state.backend, &carved, bridge_addr)
+                if pb_st ~= format.STATUS_OK then
+                    insert_free_extent_coalesced(state, bridge_addr, page_blocks)
+                    carve_status = pb_st
+                    break
+                end
+            end
+        end
+
+        if carve_status ~= format.STATUS_OK then
+            restore_carved_pages(state, &carved)
+            address_array_free(state.backend, &carved)
+            return carve_status
+        end
+
+        // Step 3: Build FreeByAddressTree bottom-up from sorted free_extents.
+        local new_fba_root: format.BlockPointer
+        zero_pointer(&new_fba_root)
+        local fba_req: BuildTreeRequest
+        fba_req.backend = state.backend
+        fba_req.extents = state.free_extents as *const FreeExtent
+        fba_req.page_addresses = carved.addresses as *const u64
+        fba_req.out_root = &new_fba_root
+        fba_req.tree_identifier = format.TREE_ID_FREE_BY_ADDRESS
+        fba_req.generation = state.current_generation
+        fba_req.extent_count = state.free_extent_count
+        fba_req.leaf_count = chosen_leaves_addr
+        fba_req.metadata_page_bytes = state.metadata_page_bytes
+        fba_req.blocks_per_page = state.blocks_per_page
+        fba_req.by_size_tree = 0
+        fba_req.reserved = 0
+
+        local build_status: i32 = build_bottom_up_free_tree(&fba_req)
+        if build_status ~= format.STATUS_OK then
+            restore_carved_pages(state, &carved)
+            address_array_free(state.backend, &carved)
+            return build_status
+        end
+
+        // Step 4: Copy & iterative-Heapsort extents by (block_count, block_address) for FreeBySizeTree.
+        local sort_bytes: u64 = state.free_extent_count * (sizeof(FreeExtent) as u64)
+        local sorted_by_size: *FreeExtent = storage_io.allocate_memory(state.backend, sort_bytes) as *FreeExtent
+        if sorted_by_size == nil then
+            restore_carved_pages(state, &carved)
+            address_array_free(state.backend, &carved)
+            return format.STATUS_NO_MEMORY
+        end
+        crypto.copy_bytes(sorted_by_size as *u8, state.free_extents as *const u8, sort_bytes)
+        sort_extents_by_size(sorted_by_size, state.free_extent_count)
+
+        local new_fbs_root: format.BlockPointer
+        zero_pointer(&new_fbs_root)
+        local fbs_req: BuildTreeRequest
+        fbs_req.backend = state.backend
+        fbs_req.extents = sorted_by_size as *const FreeExtent
+        fbs_req.page_addresses = &carved.addresses[chosen_pages_addr] as *const u64
+        fbs_req.out_root = &new_fbs_root
+        fbs_req.tree_identifier = format.TREE_ID_FREE_BY_SIZE
+        fbs_req.generation = state.current_generation
+        fbs_req.extent_count = state.free_extent_count
+        fbs_req.leaf_count = chosen_leaves_size
+        fbs_req.metadata_page_bytes = state.metadata_page_bytes
+        fbs_req.blocks_per_page = state.blocks_per_page
+        fbs_req.by_size_tree = 1
+        fbs_req.reserved = 0
+
+        build_status = build_bottom_up_free_tree(&fbs_req)
+        storage_io.free_memory(state.backend, sorted_by_size as *u8, sort_bytes)
+        if build_status ~= format.STATUS_OK then
+            restore_carved_pages(state, &carved)
+            address_array_free(state.backend, &carved)
+            return build_status
+        end
+
+        // Step 5: Record exact live free-tree pages & commit roots.
+        local rec_idx: u64 = 0
+        while rec_idx < carved.count do
+            local track_st: i32 = push_live_free_tree_page(state, carved.addresses[rec_idx])
+            if track_st ~= format.STATUS_OK then
+                state.live_free_tree_page_count = 0
+                restore_carved_pages(state, &carved)
+                address_array_free(state.backend, &carved)
+                return track_st
+            end
+            rec_idx += 1
+        end
+
+        address_array_free(state.backend, &carved)
+        copy_pointer(&state.free_by_address_root, &new_fba_root)
+        copy_pointer(&state.free_by_size_root, &new_fbs_root)
+        state.live_free_tree_generation = state.current_generation
+        state.free_trees_dirty = 0
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 4: init_allocator
+    // ========================================================================
+
+    export function init_allocator(
+        state: *AllocatorState,
+        backend: *storage_io.StorageBackend,
+        total_blocks: u64,
+        block_bytes: u32,
+        metadata_page_bytes: u32,
+        generation: u64
+    ): i32
+        if state == nil or backend == nil or generation == 0 then
+            return format.STATUS_INVALID
+        end
+        if block_bytes < 4096 or not format.is_power_of_two_u32(block_bytes) then
+            return format.STATUS_INVALID
+        end
+        if metadata_page_bytes < block_bytes or not format.is_power_of_two_u32(metadata_page_bytes) then
+            return format.STATUS_INVALID
+        end
+
+        local block_shift: u32 = format.log2_power_of_two_u32(block_bytes)
+        local blocks_per_page: u32 = metadata_page_bytes >> block_shift
+        if blocks_per_page == 0 then
+            return format.STATUS_INVALID
+        end
+
+        local reserved_prefix: u64 = compute_reserved_prefix(blocks_per_page)
+        if total_blocks <= reserved_prefix + 1 then
+            return format.STATUS_INVALID
+        end
+        local allocatable_blocks: u64 = (total_blocks - 1) - reserved_prefix
+        local min_tree_blocks: u64 = (blocks_per_page as u64) * 2
+        if allocatable_blocks > 0 and allocatable_blocks <= min_tree_blocks then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        crypto.zero_bytes(state as *u8, sizeof(AllocatorState) as u64)
+        state.backend = backend
+        state.total_blocks = total_blocks
+        state.reserved_prefix_blocks = reserved_prefix
+        state.current_generation = generation
+        state.block_bytes = block_bytes
+        state.metadata_page_bytes = metadata_page_bytes
+        state.blocks_per_page = blocks_per_page
+        state.live_free_tree_generation = generation
+        state.free_trees_dirty = 1
+
+        if allocatable_blocks > 0 then
+            local ins_st: i32 = insert_free_extent_coalesced(state, reserved_prefix, allocatable_blocks)
+            if ins_st ~= format.STATUS_OK then
+                destroy_allocator(state)
+                return ins_st
+            end
+        end
+
+        local flush_st: i32 = finalize_checkpoint(state)
+        if flush_st ~= format.STATUS_OK then
+            destroy_allocator(state)
+            return flush_st
+        end
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 5: load_allocator (Mounts Any GFS v1 Superblock)
+    // ========================================================================
+
+    export function load_allocator(
+        state: *AllocatorState,
+        backend: *storage_io.StorageBackend,
+        superblock: *const format.Superblock
+    ): i32
+        if state == nil or backend == nil or superblock == nil then
+            return format.STATUS_INVALID
+        end
+        if not format.check_superblock_magic(&superblock.magic[0]) then
+            return format.STATUS_CORRUPT
+        end
+        if superblock.format_version ~= format.FORMAT_VERSION_1 or superblock.generation == 0 then
+            return format.STATUS_CORRUPT
+        end
+        if superblock.block_bytes < 4096 or not format.is_power_of_two_u32(superblock.block_bytes) then
+            return format.STATUS_CORRUPT
+        end
+        if superblock.metadata_page_bytes < superblock.block_bytes or not format.is_power_of_two_u32(superblock.metadata_page_bytes) then
+            return format.STATUS_CORRUPT
+        end
+
+        local block_shift: u32 = format.log2_power_of_two_u32(superblock.block_bytes)
+        local blocks_per_page: u32 = superblock.metadata_page_bytes >> block_shift
+        local reserved_prefix: u64 = compute_reserved_prefix(blocks_per_page)
+        if superblock.total_blocks <= reserved_prefix + 1 then
+            return format.STATUS_CORRUPT
+        end
+        if superblock.backup_block_address ~= superblock.total_blocks - 1 then
+            return format.STATUS_CORRUPT
+        end
+
+        crypto.zero_bytes(state as *u8, sizeof(AllocatorState) as u64)
+        state.backend = backend
+        copy_pointer(&state.free_by_address_root, &superblock.free_by_address_tree)
+        copy_pointer(&state.free_by_size_root, &superblock.free_by_size_tree)
+        copy_pointer(&state.shared_reference_root, &superblock.shared_reference_tree)
+        state.total_blocks = superblock.total_blocks
+        state.free_blocks = 0
+        state.reserved_prefix_blocks = reserved_prefix
+        state.current_generation = superblock.generation
+        state.block_bytes = superblock.block_bytes
+        state.metadata_page_bytes = superblock.metadata_page_bytes
+        state.blocks_per_page = blocks_per_page
+        state.live_free_tree_generation = superblock.generation
+        state.free_trees_dirty = 0
+
+        local page_bytes: u64 = state.metadata_page_bytes as u64
+        local page_buf: *u8 = storage_io.allocate_memory(backend, page_bytes)
+        if page_buf == nil then
+            destroy_allocator(state)
+            return format.STATUS_NO_MEMORY
+        end
+
+        local stack: TreeWalkStack
+        walk_stack_init(&stack)
+        local op_status: i32 = format.STATUS_OK
+
+        // Pass 1: Walk FreeByAddressTree left-to-right, loading extents & recording page addresses.
+        if state.free_by_address_root.block_address ~= 0 then
+            op_status = walk_stack_push(backend, &stack, &state.free_by_address_root, -1)
+            local has_prev: bool = false
+            local prev_end: u64 = 0
+
+            while op_status == format.STATUS_OK and stack.count > 0 do
+                stack.count -= 1
+                local frame: TreeWalkFrame
+                crypto.copy_bytes(&frame as *u8, &stack.frames[stack.count] as *const u8, sizeof(TreeWalkFrame) as u64)
+
+                op_status = read_and_verify_free_page(
+                    state as *const AllocatorState,
+                    format.TREE_ID_FREE_BY_ADDRESS,
+                    &frame.pointer,
+                    frame.expected_level,
+                    page_buf
+                )
+                if op_status ~= format.STATUS_OK then
+                    break
+                end
+
+                op_status = push_live_free_tree_page(state, frame.pointer.block_address)
+                if op_status ~= format.STATUS_OK then
+                    break
+                end
+
+                local header: *const format.TreePageHeader = page_header_const(page_buf as *const u8)
+                if header.level == 0 then
+                    local idx: u32 = 0
+                    while idx < header.entry_count do
+                        local slot: *const format.LeafSlot = leaf_slot_const(page_buf as *const u8, idx)
+                        if slot.key.record_kind ~= format.RECORD_FREE_BY_ADDRESS
+                            or slot.key.secondary_key ~= 0
+                            or slot.key.collision_sequence ~= 0
+                            or slot.value_bytes ~= 8
+                        then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        if (slot.value_offset & 7) ~= 0 or (slot.value_offset as u64) + 8 > page_bytes then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        local count_val: u64 = 0
+                        crypto.copy_bytes(&count_val as *u8, page_bytes_const(page_buf as *const u8, slot.value_offset as u64), 8)
+                        local addr_val: u64 = slot.key.primary_key
+                        if not is_valid_allocatable_range(state as *const AllocatorState, addr_val, count_val) then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        if has_prev and addr_val <= prev_end then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        prev_end = addr_val + count_val
+                        has_prev = true
+
+                        op_status = ensure_free_extent_capacity(state, state.free_extent_count + 1)
+                        if op_status ~= format.STATUS_OK then
+                            break
+                        end
+                        state.free_extents[state.free_extent_count].block_address = addr_val
+                        state.free_extents[state.free_extent_count].block_count = count_val
+                        state.free_extent_count += 1
+                        state.free_blocks += count_val
+                        idx += 1
+                    end
+                else
+                    local push_idx: u32 = header.entry_count
+                    while push_idx > 0 do
+                        push_idx -= 1
+                        local entry: *const format.InternalEntry = internal_entry_const(page_buf as *const u8, push_idx)
+                        op_status = walk_stack_push(backend, &stack, &entry.child, (header.level as i32) - 1)
+                        if op_status ~= format.STATUS_OK then
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        if op_status == format.STATUS_OK and state.free_blocks ~= superblock.free_blocks then
+            op_status = format.STATUS_CORRUPT
+        end
+
+        // Pass 2: Walk FreeBySizeTree, recording page addresses & verifying 1:1 bijection with free_extents.
+        local size_record_count: u64 = 0
+        if op_status == format.STATUS_OK and state.free_by_size_root.block_address ~= 0 then
+            stack.count = 0
+            op_status = walk_stack_push(backend, &stack, &state.free_by_size_root, -1)
+
+            while op_status == format.STATUS_OK and stack.count > 0 do
+                stack.count -= 1
+                local frame: TreeWalkFrame
+                crypto.copy_bytes(&frame as *u8, &stack.frames[stack.count] as *const u8, sizeof(TreeWalkFrame) as u64)
+
+                op_status = read_and_verify_free_page(
+                    state as *const AllocatorState,
+                    format.TREE_ID_FREE_BY_SIZE,
+                    &frame.pointer,
+                    frame.expected_level,
+                    page_buf
+                )
+                if op_status ~= format.STATUS_OK then
+                    break
+                end
+
+                op_status = push_live_free_tree_page(state, frame.pointer.block_address)
+                if op_status ~= format.STATUS_OK then
+                    break
+                end
+
+                local header: *const format.TreePageHeader = page_header_const(page_buf as *const u8)
+                if header.level == 0 then
+                    local idx: u32 = 0
+                    while idx < header.entry_count do
+                        local slot: *const format.LeafSlot = leaf_slot_const(page_buf as *const u8, idx)
+                        if slot.key.record_kind ~= format.RECORD_FREE_BY_SIZE
+                            or slot.key.collision_sequence ~= 0
+                            or slot.value_bytes ~= 0
+                        then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        local expected_count: u64 = slot.key.primary_key
+                        local expected_addr: u64 = slot.key.secondary_key
+                        local match_idx: u64 = find_free_extent_slot(state as *const AllocatorState, expected_addr)
+                        if match_idx >= state.free_extent_count
+                            or state.free_extents[match_idx].block_address ~= expected_addr
+                            or state.free_extents[match_idx].block_count ~= expected_count
+                        then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        size_record_count += 1
+                        idx += 1
+                    end
+                else
+                    local push_idx: u32 = header.entry_count
+                    while push_idx > 0 do
+                        push_idx -= 1
+                        local entry: *const format.InternalEntry = internal_entry_const(page_buf as *const u8, push_idx)
+                        op_status = walk_stack_push(backend, &stack, &entry.child, (header.level as i32) - 1)
+                        if op_status ~= format.STATUS_OK then
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        walk_stack_free(backend, &stack)
+        storage_io.free_memory(backend, page_buf, page_bytes)
+
+        if op_status == format.STATUS_OK and size_record_count ~= state.free_extent_count then
+            op_status = format.STATUS_CORRUPT
+        end
+
+        if op_status ~= format.STATUS_OK then
+            destroy_allocator(state)
+            return op_status
+        end
+
+        state.free_trees_dirty = 0
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 6: allocate_extent (Best-Fit, Lowest Address Tie-Break)
+    // ========================================================================
+
+    export function allocate_extent(
+        state: *AllocatorState,
+        block_count: u64,
+        out_block_address: *u64
+    ): i32
+        if state == nil or out_block_address == nil or block_count == 0 then
+            return format.STATUS_INVALID
+        end
+        if state.free_extent_count == 0 or state.free_blocks < block_count then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local best_found: bool = false
+        local best_idx: u64 = 0
+        local best_size: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+        local idx: u64 = 0
+        while idx < state.free_extent_count do
+            local ext_size: u64 = state.free_extents[idx].block_count
+            if ext_size >= block_count and ext_size < best_size then
+                best_size = ext_size
+                best_idx = idx
+                best_found = true
+                if ext_size == block_count then
+                    break
+                end
+            end
+            idx += 1
+        end
+
+        if not best_found then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local chosen_address: u64 = state.free_extents[best_idx].block_address
+        if best_size == block_count then
+            local move_idx: u64 = best_idx
+            while move_idx + 1 < state.free_extent_count do
+                state.free_extents[move_idx].block_address = state.free_extents[move_idx + 1].block_address
+                state.free_extents[move_idx].block_count = state.free_extents[move_idx + 1].block_count
+                move_idx += 1
+            end
+            state.free_extent_count -= 1
+        else
+            state.free_extents[best_idx].block_address += block_count
+            state.free_extents[best_idx].block_count -= block_count
+        end
+
+        state.free_blocks -= block_count
+        state.free_trees_dirty = 1
+        out_block_address.* = chosen_address
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 7: defer_free_extent (Invariant P1 Queueing)
+    // ========================================================================
+
+    export function defer_free_extent(
+        state: *AllocatorState,
+        block_address: u64,
+        block_count: u64
+    ): i32
+        if state == nil then
+            return format.STATUS_INVALID
+        end
+        if block_count == 0 then
+            return format.STATUS_OK
+        end
+        if not is_valid_allocatable_range(state as *const AllocatorState, block_address, block_count) then
+            return format.STATUS_INVALID
+        end
+
+        if state.pending_free_count == state.pending_free_capacity then
+            local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+            if state.pending_free_capacity > 0 then
+                new_cap = state.pending_free_capacity * 2
+            end
+            local elem_bytes: u64 = sizeof(PendingFreeExtent) as u64
+            local raw: *u8 = storage_io.allocate_memory(state.backend, new_cap * elem_bytes)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if state.pending_frees ~= nil and state.pending_free_count > 0 then
+                crypto.copy_bytes(raw, state.pending_frees as *const u8, state.pending_free_count * elem_bytes)
+                storage_io.free_memory(state.backend, state.pending_frees as *u8, state.pending_free_capacity * elem_bytes)
+            end
+            state.pending_frees = raw as *PendingFreeExtent
+            state.pending_free_capacity = new_cap
+        end
+
+        local dst: *PendingFreeExtent = &state.pending_frees[state.pending_free_count]
+        dst.block_address = block_address
+        dst.block_count = block_count
+        dst.retired_generation = state.current_generation
+        state.pending_free_count += 1
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 8: drain_reclaimable_frees (Coalesce + TRIM/Discard)
+    // ========================================================================
+
+    export function drain_reclaimable_frees(
+        state: *AllocatorState,
+        force_all: bool
+    ): i32
+        if state == nil then
+            return format.STATUS_INVALID
+        end
+
+        local read_idx: u64 = 0
+        local write_idx: u64 = 0
+
+        while read_idx < state.pending_free_count do
+            local entry_addr: u64 = state.pending_frees[read_idx].block_address
+            local entry_count: u64 = state.pending_frees[read_idx].block_count
+            local entry_gen: u64 = state.pending_frees[read_idx].retired_generation
+
+            local gen_eligible: bool = force_all
+            if not gen_eligible then
+                if state.current_generation >= entry_gen and (state.current_generation - entry_gen) >= 2 then
+                    gen_eligible = true
+                end
+            end
+
+            if gen_eligible and not is_range_pinned(state as *const AllocatorState, entry_addr, entry_count) then
+                local ins_st: i32 = insert_free_extent_coalesced(state, entry_addr, entry_count)
+                if ins_st ~= format.STATUS_OK then
+                    // Preserve this entry and all remaining unprocessed entries before returning error.
+                    while read_idx < state.pending_free_count do
+                        if write_idx ~= read_idx then
+                            state.pending_frees[write_idx].block_address = state.pending_frees[read_idx].block_address
+                            state.pending_frees[write_idx].block_count = state.pending_frees[read_idx].block_count
+                            state.pending_frees[write_idx].retired_generation = state.pending_frees[read_idx].retired_generation
+                        end
+                        write_idx += 1
+                        read_idx += 1
+                    end
+                    state.pending_free_count = write_idx
+                    return ins_st
+                end
+
+                local disc_st: i32 = storage_io.discard_blocks(state.backend, entry_addr, entry_count)
+                if disc_st ~= format.STATUS_OK and disc_st ~= format.STATUS_UNSUPPORTED and disc_st ~= IO_UNSUPPORTED_ALT then
+                    // Entry already reclaimed into free_extents; preserve remaining pending entries.
+                    read_idx += 1
+                    while read_idx < state.pending_free_count do
+                        if write_idx ~= read_idx then
+                            state.pending_frees[write_idx].block_address = state.pending_frees[read_idx].block_address
+                            state.pending_frees[write_idx].block_count = state.pending_frees[read_idx].block_count
+                            state.pending_frees[write_idx].retired_generation = state.pending_frees[read_idx].retired_generation
+                        end
+                        write_idx += 1
+                        read_idx += 1
+                    end
+                    state.pending_free_count = write_idx
+                    return disc_st
+                end
+            else
+                if write_idx ~= read_idx then
+                    state.pending_frees[write_idx].block_address = entry_addr
+                    state.pending_frees[write_idx].block_count = entry_count
+                    state.pending_frees[write_idx].retired_generation = entry_gen
+                end
+                write_idx += 1
+            end
+
+            read_idx += 1
+        end
+
+        state.pending_free_count = write_idx
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operations 9 & 10: pin_extent / unpin_extent (Live VmObj Views)
+    // ========================================================================
+
+    export function pin_extent(
+        state: *AllocatorState,
+        block_address: u64,
+        block_count: u64
+    ): i32
+        if state == nil then
+            return format.STATUS_INVALID
+        end
+        if not is_valid_allocatable_range(state as *const AllocatorState, block_address, block_count) then
+            return format.STATUS_INVALID
+        end
+
+        local idx: u64 = 0
+        while idx < state.pinned_extent_count do
+            if state.pinned_extents[idx].block_address == block_address
+                and state.pinned_extents[idx].block_count == block_count
+            then
+                if state.pinned_extents[idx].pin_count == 0xFFFF_FFFF_FFFF_FFFF then
+                    return format.STATUS_OUT_OF_RANGE
+                end
+                state.pinned_extents[idx].pin_count += 1
+                return format.STATUS_OK
+            end
+            idx += 1
+        end
+
+        if state.pinned_extent_count == state.pinned_extent_capacity then
+            local new_cap: u64 = INITIAL_ARRAY_CAPACITY
+            if state.pinned_extent_capacity > 0 then
+                new_cap = state.pinned_extent_capacity * 2
+            end
+            local elem_bytes: u64 = sizeof(PinnedExtent) as u64
+            local raw: *u8 = storage_io.allocate_memory(state.backend, new_cap * elem_bytes)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if state.pinned_extents ~= nil and state.pinned_extent_count > 0 then
+                crypto.copy_bytes(raw, state.pinned_extents as *const u8, state.pinned_extent_count * elem_bytes)
+                storage_io.free_memory(state.backend, state.pinned_extents as *u8, state.pinned_extent_capacity * elem_bytes)
+            end
+            state.pinned_extents = raw as *PinnedExtent
+            state.pinned_extent_capacity = new_cap
+        end
+
+        local dst: *PinnedExtent = &state.pinned_extents[state.pinned_extent_count]
+        dst.block_address = block_address
+        dst.block_count = block_count
+        dst.pin_count = 1
+        state.pinned_extent_count += 1
+        return format.STATUS_OK
+    end
+
+    export function unpin_extent(
+        state: *AllocatorState,
+        block_address: u64,
+        block_count: u64
+    ): i32
+        if state == nil or block_count == 0 then
+            return format.STATUS_INVALID
+        end
+
+        local idx: u64 = 0
+        while idx < state.pinned_extent_count do
+            if state.pinned_extents[idx].block_address == block_address
+                and state.pinned_extents[idx].block_count == block_count
+            then
+                if state.pinned_extents[idx].pin_count > 1 then
+                    state.pinned_extents[idx].pin_count -= 1
+                else
+                    local last_idx: u64 = state.pinned_extent_count - 1
+                    if idx ~= last_idx then
+                        state.pinned_extents[idx].block_address = state.pinned_extents[last_idx].block_address
+                        state.pinned_extents[idx].block_count = state.pinned_extents[last_idx].block_count
+                        state.pinned_extents[idx].pin_count = state.pinned_extents[last_idx].pin_count
+                    end
+                    state.pinned_extent_count -= 1
+                end
+                return format.STATUS_OK
+            end
+            idx += 1
+        end
+
+        return format.STATUS_NOT_FOUND
+    end
+
+    // ========================================================================
+    // Exported Operations 11, 12 & 13: Shared Reference Tree (Sound Reflinks)
+    // ========================================================================
+
+    export function lookup_shared_reference(
+        state: *const AllocatorState,
+        block_address: u64,
+        out_record: *format.SharedReferenceRecord
+    ): i32
+        if state == nil or out_record == nil then
+            return format.STATUS_INVALID
+        end
+        if state.shared_reference_root.block_address == 0 then
+            return format.STATUS_NOT_FOUND
+        end
+
+        local ctx: tree.TreeContext
+        build_read_tree_context(state, format.TREE_ID_SHARED_REFERENCES, &ctx)
+
+        local key: format.TreeKey
+        key.primary_key = block_address
+        key.secondary_key = 0
+        key.collision_sequence = 0
+        key.record_kind = format.RECORD_SHARED_REFERENCE
+        key.flags = 0
+        key.reserved = 0
+
+        local out_bytes: u64 = 0
+        local status: i32 = tree.find_exact(
+            &ctx,
+            &state.shared_reference_root,
+            &key,
+            out_record as *u8,
+            sizeof(format.SharedReferenceRecord) as u64,
+            &out_bytes
+        )
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if out_bytes ~= (sizeof(format.SharedReferenceRecord) as u64) then
+            return format.STATUS_CORRUPT
+        end
+        return format.STATUS_OK
+    end
+
+    export function increment_shared_reference(
+        state: *AllocatorState,
+        block_address: u64,
+        block_count: u64,
+        initial_reference_count: u64
+    ): i32
+        if state == nil or initial_reference_count == 0 then
+            return format.STATUS_INVALID
+        end
+        if not is_valid_allocatable_range(state as *const AllocatorState, block_address, block_count) then
+            return format.STATUS_INVALID
+        end
+
+        local hooks: storage_io.BlockAllocationHooks
+        get_allocation_hooks(state, &hooks)
+        local ctx: tree.TreeContext
+        build_tree_context(state, &hooks, format.TREE_ID_SHARED_REFERENCES, &ctx)
+
+        local key: format.TreeKey
+        key.primary_key = block_address
+        key.secondary_key = 0
+        key.collision_sequence = 0
+        key.record_kind = format.RECORD_SHARED_REFERENCE
+        key.flags = 0
+        key.reserved = 0
+
+        local record: format.SharedReferenceRecord
+        record.reference_count = 0
+        record.block_count = 0
+
+        if state.shared_reference_root.block_address ~= 0 then
+            local found_bytes: u64 = 0
+            local find_st: i32 = tree.find_exact(
+                &ctx,
+                &state.shared_reference_root,
+                &key,
+                &record as *u8,
+                sizeof(format.SharedReferenceRecord) as u64,
+                &found_bytes
+            )
+            if find_st == format.STATUS_OK then
+                if found_bytes ~= (sizeof(format.SharedReferenceRecord) as u64) or record.block_count ~= block_count then
+                    return format.STATUS_CORRUPT
+                end
+                if record.reference_count == 0xFFFF_FFFF_FFFF_FFFF then
+                    return format.STATUS_OUT_OF_RANGE
+                end
+                record.reference_count += 1
+                return tree.put_record(
+                    &ctx,
+                    &state.shared_reference_root,
+                    &key,
+                    &record as *const u8,
+                    sizeof(format.SharedReferenceRecord) as u64
+                )
+            elseif find_st ~= format.STATUS_NOT_FOUND then
+                return find_st
+            end
+        end
+
+        record.reference_count = initial_reference_count
+        record.block_count = block_count
+        return tree.put_record(
+            &ctx,
+            &state.shared_reference_root,
+            &key,
+            &record as *const u8,
+            sizeof(format.SharedReferenceRecord) as u64
+        )
+    end
+
+    export function retire_physical_extent(
+        state: *AllocatorState,
+        block_address: u64,
+        block_count: u64
+    ): i32
+        if state == nil then
+            return format.STATUS_INVALID
+        end
+        if block_count == 0 then
+            return format.STATUS_OK
+        end
+        if not is_valid_allocatable_range(state as *const AllocatorState, block_address, block_count) then
+            return format.STATUS_INVALID
+        end
+
+        // Zero-tax fast path when no clones exist on the volume.
+        if state.shared_reference_root.block_address == 0 then
+            return defer_free_extent(state, block_address, block_count)
+        end
+
+        local hooks: storage_io.BlockAllocationHooks
+        get_allocation_hooks(state, &hooks)
+        local ctx: tree.TreeContext
+        build_tree_context(state, &hooks, format.TREE_ID_SHARED_REFERENCES, &ctx)
+
+        local key: format.TreeKey
+        key.primary_key = block_address
+        key.secondary_key = 0
+        key.collision_sequence = 0
+        key.record_kind = format.RECORD_SHARED_REFERENCE
+        key.flags = 0
+        key.reserved = 0
+
+        local record: format.SharedReferenceRecord
+        record.reference_count = 0
+        record.block_count = 0
+        local found_bytes: u64 = 0
+
+        local find_st: i32 = tree.find_exact(
+            &ctx,
+            &state.shared_reference_root,
+            &key,
+            &record as *u8,
+            sizeof(format.SharedReferenceRecord) as u64,
+            &found_bytes
+        )
+        if find_st == format.STATUS_NOT_FOUND then
+            return defer_free_extent(state, block_address, block_count)
+        elseif find_st ~= format.STATUS_OK then
+            return find_st
+        end
+
+        if found_bytes ~= (sizeof(format.SharedReferenceRecord) as u64) or record.block_count ~= block_count then
+            return format.STATUS_CORRUPT
+        end
+
+        if record.reference_count <= 1 then
+            local del_st: i32 = tree.delete_record(&ctx, &state.shared_reference_root, &key)
+            if del_st ~= format.STATUS_OK then
+                return del_st
+            end
+            return defer_free_extent(state, block_address, block_count)
+        end
+
+        record.reference_count -= 1
+        return tree.put_record(
+            &ctx,
+            &state.shared_reference_root,
+            &key,
+            &record as *const u8,
+            sizeof(format.SharedReferenceRecord) as u64
+        )
+    end
+
+    // ========================================================================
+    // Exported Operations 14 & 15: Snapshot Deadlist (O(Delta) Sound Reclamation)
+    // ========================================================================
+
+    export function record_deadlist_extent(
+        state: *AllocatorState,
+        deadlist_root: *format.BlockPointer,
+        subvolume_id: u64,
+        birth_generation: u64,
+        block_address: u64,
+        block_count: u64
+    ): i32
+        if state == nil or deadlist_root == nil or subvolume_id == 0 or birth_generation == 0 then
+            return format.STATUS_INVALID
+        end
+        if not is_valid_allocatable_range(state as *const AllocatorState, block_address, block_count) then
+            return format.STATUS_INVALID
+        end
+
+        local hooks: storage_io.BlockAllocationHooks
+        get_allocation_hooks(state, &hooks)
+        local ctx: tree.TreeContext
+        build_tree_context(state, &hooks, format.TREE_ID_DEADLIST_BASE + subvolume_id, &ctx)
+
+        local key: format.TreeKey
+        key.primary_key = birth_generation
+        key.secondary_key = block_address
+        key.collision_sequence = 0
+        key.record_kind = format.RECORD_DEADLIST
+        key.flags = 0
+        key.reserved = 0
+
+        // Support multiple references to the same physical extent born at the same generation
+        // by selecting the lowest unused collision_sequence.
+        if deadlist_root.block_address ~= 0 then
+            local probe_val: u64 = 0
+            local probe_bytes: u64 = 0
+            while true do
+                local probe_st: i32 = tree.find_exact(
+                    &ctx,
+                    deadlist_root as *const format.BlockPointer,
+                    &key,
+                    &probe_val as *u8,
+                    8,
+                    &probe_bytes
+                )
+                if probe_st == format.STATUS_NOT_FOUND then
+                    break
+                elseif probe_st ~= format.STATUS_OK then
+                    return probe_st
+                end
+                if key.collision_sequence == 0xFFFF_FFFF then
+                    return format.STATUS_OUT_OF_RANGE
+                end
+                key.collision_sequence += 1
+            end
+        end
+
+        local count_val: u64 = block_count
+        return tree.put_record(&ctx, deadlist_root, &key, &count_val as *const u8, 8)
+    end
+
+    export function reclaim_snapshot_deadlist(
+        state: *AllocatorState,
+        deadlist_root: *format.BlockPointer,
+        subvolume_id: u64,
+        previous_snapshot_generation: u64
+    ): i32
+        if state == nil or deadlist_root == nil or subvolume_id == 0 then
+            return format.STATUS_INVALID
+        end
+        if deadlist_root.block_address == 0 then
+            return format.STATUS_OK
+        end
+        if previous_snapshot_generation == 0xFFFF_FFFF_FFFF_FFFF then
+            return format.STATUS_OK
+        end
+
+        local hooks: storage_io.BlockAllocationHooks
+        get_allocation_hooks(state, &hooks)
+        local ctx: tree.TreeContext
+        build_tree_context(state, &hooks, format.TREE_ID_DEADLIST_BASE + subvolume_id, &ctx)
+
+        local search_key: format.TreeKey
+        search_key.primary_key = previous_snapshot_generation + 1
+        search_key.secondary_key = 0
+        search_key.collision_sequence = 0
+        search_key.record_kind = format.RECORD_DEADLIST
+        search_key.flags = 0
+        search_key.reserved = 0
+
+        while deadlist_root.block_address ~= 0 do
+            local block_count_val: u64 = 0
+            local lookup: tree.LookupResult
+            crypto.zero_bytes(&lookup as *u8, sizeof(tree.LookupResult) as u64)
+            lookup.value_buffer = &block_count_val as *u8
+            lookup.value_capacity = 8
+
+            local find_st: i32 = tree.find_lower_bound(
+                &ctx,
+                deadlist_root as *const format.BlockPointer,
+                &search_key,
+                &lookup
+            )
+            if find_st == format.STATUS_NOT_FOUND then
+                break
+            elseif find_st ~= format.STATUS_OK then
+                return find_st
+            end
+
+            if lookup.found_key.record_kind ~= format.RECORD_DEADLIST
+                or lookup.value_bytes ~= 8
+                or lookup.found_key.primary_key <= previous_snapshot_generation
+            then
+                return format.STATUS_CORRUPT
+            end
+
+            local del_st: i32 = tree.delete_record(&ctx, deadlist_root, &lookup.found_key)
+            if del_st ~= format.STATUS_OK then
+                return del_st
+            end
+
+            local ret_st: i32 = retire_physical_extent(state, lookup.found_key.secondary_key, block_count_val)
+            if ret_st ~= format.STATUS_OK then
+                return ret_st
+            end
+        end
+
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 16: audit_free_trees (Read-Only Full Consistency Scrub)
+    // ========================================================================
+
+    export function audit_free_trees(
+        state: *const AllocatorState,
+        out_extent_count: *u64,
+        out_total_free_blocks: *u64
+    ): i32
+        if state == nil or state.backend == nil then
+            return format.STATUS_INVALID
+        end
+        if state.free_trees_dirty ~= 0 then
+            return format.STATUS_CONFLICT
+        end
+
+        // Step 1: Full Merkle scrub of both on-disk B+Trees via tree.verify_tree.
+        local fba_ctx: tree.TreeContext
+        build_read_tree_context(state, format.TREE_ID_FREE_BY_ADDRESS, &fba_ctx)
+        local fba_pages: u64 = 0
+        local fba_records: u64 = 0
+        local fba_st: i32 = tree.verify_tree(&fba_ctx, &state.free_by_address_root, &fba_pages, &fba_records)
+        if fba_st ~= format.STATUS_OK then
+            return fba_st
+        end
+
+        local fbs_ctx: tree.TreeContext
+        build_read_tree_context(state, format.TREE_ID_FREE_BY_SIZE, &fbs_ctx)
+        local fbs_pages: u64 = 0
+        local fbs_records: u64 = 0
+        local fbs_st: i32 = tree.verify_tree(&fbs_ctx, &state.free_by_size_root, &fbs_pages, &fbs_records)
+        if fbs_st ~= format.STATUS_OK then
+            return fbs_st
+        end
+
+        if fba_records ~= fbs_records or fba_records ~= state.free_extent_count then
+            return format.STATUS_CORRUPT
+        end
+
+        if fba_records == 0 then
+            if state.free_blocks ~= 0 then
+                return format.STATUS_CORRUPT
+            end
+            if out_extent_count ~= nil then
+                out_extent_count.* = 0
+            end
+            if out_total_free_blocks ~= nil then
+                out_total_free_blocks.* = 0
+            end
+            return format.STATUS_OK
+        end
+
+        // Step 2: Traverse every record in FreeByAddressTree in sorted order; verify bounds,
+        // zero overlaps, zero uncoalesced adjacent extents, exact 1:1 membership in FreeBySizeTree,
+        // and exact sum == state.free_blocks.
+        local page_bytes: u64 = state.metadata_page_bytes as u64
+        local page_buf: *u8 = storage_io.allocate_memory(state.backend, page_bytes)
+        if page_buf == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local stack: TreeWalkStack
+        walk_stack_init(&stack)
+        local op_status: i32 = walk_stack_push(state.backend, &stack, &state.free_by_address_root, -1)
+
+        local visited_count: u64 = 0
+        local total_free: u64 = 0
+        local has_prev: bool = false
+        local prev_end: u64 = 0
+
+        while op_status == format.STATUS_OK and stack.count > 0 do
+            stack.count -= 1
+            local frame: TreeWalkFrame
+            crypto.copy_bytes(&frame as *u8, &stack.frames[stack.count] as *const u8, sizeof(TreeWalkFrame) as u64)
+
+            op_status = read_and_verify_free_page(
+                state,
+                format.TREE_ID_FREE_BY_ADDRESS,
+                &frame.pointer,
+                frame.expected_level,
+                page_buf
+            )
+            if op_status ~= format.STATUS_OK then
+                break
+            end
+
+            local header: *const format.TreePageHeader = page_header_const(page_buf as *const u8)
+            if header.level == 0 then
+                local idx: u32 = 0
+                while idx < header.entry_count do
+                    local slot: *const format.LeafSlot = leaf_slot_const(page_buf as *const u8, idx)
+                    if slot.key.record_kind ~= format.RECORD_FREE_BY_ADDRESS
+                        or slot.key.secondary_key ~= 0
+                        or slot.key.collision_sequence ~= 0
+                        or slot.value_bytes ~= 8
+                    then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    local count_val: u64 = 0
+                    crypto.copy_bytes(&count_val as *u8, page_bytes_const(page_buf as *const u8, slot.value_offset as u64), 8)
+                    local addr_val: u64 = slot.key.primary_key
+
+                    if not is_valid_allocatable_range(state, addr_val, count_val) then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    // Strictly > prev_end rejects BOTH overlaps AND uncoalesced adjacent extents!
+                    if has_prev and addr_val <= prev_end then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    prev_end = addr_val + count_val
+                    has_prev = true
+
+                    // Cross-check exact match in FreeBySizeTree.
+                    local size_key: format.TreeKey
+                    size_key.primary_key = count_val
+                    size_key.secondary_key = addr_val
+                    size_key.collision_sequence = 0
+                    size_key.record_kind = format.RECORD_FREE_BY_SIZE
+                    size_key.flags = 0
+                    size_key.reserved = 0
+                    local size_val_bytes: u64 = 0
+                    local match_st: i32 = tree.find_exact(&fbs_ctx, &state.free_by_size_root, &size_key, nil, 0, &size_val_bytes)
+                    if match_st ~= format.STATUS_OK or size_val_bytes ~= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+
+                    // Cross-check exact match with in-memory coalesced index.
+                    if visited_count >= state.free_extent_count
+                        or state.free_extents[visited_count].block_address ~= addr_val
+                        or state.free_extents[visited_count].block_count ~= count_val
+                    then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+
+                    total_free += count_val
+                    visited_count += 1
+                    idx += 1
+                end
+            else
+                local push_idx: u32 = header.entry_count
+                while push_idx > 0 do
+                    push_idx -= 1
+                    local entry: *const format.InternalEntry = internal_entry_const(page_buf as *const u8, push_idx)
+                    op_status = walk_stack_push(state.backend, &stack, &entry.child, (header.level as i32) - 1)
+                    if op_status ~= format.STATUS_OK then
+                        break
+                    end
+                end
+            end
+        end
+
+        walk_stack_free(state.backend, &stack)
+        storage_io.free_memory(state.backend, page_buf, page_bytes)
+
+        if op_status ~= format.STATUS_OK then
+            return op_status
+        end
+        if visited_count ~= fba_records or total_free ~= state.free_blocks then
+            return format.STATUS_CORRUPT
+        end
+
+        if out_extent_count ~= nil then
+            out_extent_count.* = visited_count
+        end
+        if out_total_free_blocks ~= nil then
+            out_total_free_blocks.* = total_free
+        end
+        return format.STATUS_OK
+    end
+
+end
