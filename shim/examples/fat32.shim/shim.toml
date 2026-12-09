@@ -1,0 +1,40 @@
+# user/gfs/shim/examples/fat32.shim/shim.toml — FAT32 / FAT16 Removable & ESP Volume Shim Manifest
+# Matched statically by volumes.gex BEFORE executing any untrusted parser code.
+
+[shim]
+name = "FAT32 / FAT16 Volume"
+identifier = "groudon.shim.fat32"
+summary = "Sandboxed Tier-1 mutable FAT32 and FAT16 shim for EFI System Partitions and removable media"
+format_name = "fat32"
+runtime = "native"
+entry = "main.gex"
+protocol_version = 1
+profile_tier = 1
+source_kind = "block_volume"
+
+[match]
+# GPT EFI System Partition + Microsoft Basic Data Partition
+gpt_type_guids = [
+    "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+    "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+]
+# MBR FAT32 CHS/LBA and FAT16 partition types
+mbr_partition_types = ["0x0B", "0x0C", "0x0E", "0x06"]
+
+# Static BIOS Parameter Block boot signature (0x55 0xAA at byte offset 510)
+[[match.magic]]
+offset = 510
+hex = "55AA"
+
+# Static FAT32 filesystem type label ("FAT32   " at byte offset 82)
+[[match.magic]]
+offset = 82
+ascii = "FAT32   "
+
+[sandbox]
+memory = "16M"
+dma = "4M"
+probe_timeout_ms = 500
+# Removable and foreign block media always strips RIGHT_EXEC (noexec = true)
+default_rights = ["read", "write", "inspect", "enumerate", "flush"]
+noexec = true

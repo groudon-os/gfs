@@ -1,0 +1,28 @@
+# user/gfs/shim/examples/tar.shim/shim.toml — POSIX ustar / PAX Archive Shim Manifest
+# App-local zero-privilege mount: launches in a child Job holding only a read-only File handle.
+
+[shim]
+name = "POSIX Tar Archive"
+identifier = "groudon.shim.tar"
+summary = "Read-only POSIX ustar, GNU longname, and PAX .tar archive filesystem shim"
+format_name = "tar"
+runtime = "kahlua"
+entry = "main.lua"
+protocol_version = 1
+profile_tier = 0
+source_kind = "file"
+
+[match]
+file_extensions = [".tar"]
+
+# POSIX ustar magic at byte offset 257 ("ustar")
+[[match.magic]]
+offset = 257
+ascii = "ustar"
+
+[sandbox]
+memory = "16M"
+dma = "0"
+probe_timeout_ms = 500
+default_rights = ["read", "inspect", "enumerate", "flush"]
+noexec = true

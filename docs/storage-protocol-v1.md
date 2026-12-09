@@ -322,6 +322,6 @@ const assert(sizeof(SetObjectInfoRequest) == 48)
    - Archives (`.tar`, `.zip`, `.iso`, `GRD1`) and cloud shares (`s3://`, `sftp://`) launch directly in a child `Job` holding only a single read-only `File` handle or `network` `ChannelEnd` — zero global mount table, instant teardown on close.
 3. **Authoring Multipliers:**
    - **6-Callback `shim` SDK (Hydro + Kyogre + Kahlua):** Implement `mount`, `get_object_info`, `list_directory`, `open_child`, `read_bytes`, `unmount` (and optionally Tier-1 mutators); the SDK manages `Port` loops, `VmObj` slabs, `derive_root` attenuation, and `..` confinement automatically.
-   - **Primal C (`ky`) `fuse_adapter.h`:** Maps classic `struct fuse_operations` onto the shim SDK so MIT/BSD parsers (`FatFs`, `lwext4`, `exfat`, `apfs-fuse`, `libarchive`) compile cleanly into sandboxed `GEX1` `.shim` bundles.
+   - **Native Hydro / Kyogre Shims + Kahlua Shims:** Write performance-critical block shims (`fat32.shim`, `exfat.shim`, `ext4.shim`) in Hydro + Kyogre `.asm` (`GEX1`), and ergonomic archive/network shims (`tar.shim`, `zip.shim`, `s3.shim`) in Kahlua (Lua 5.5) running on the shared runner with zero C toolchains.
    - **`virtiofs.shim` + `plan9.shim`:** Instant host-filesystem bridge in QEMU/KVM and NAS environments.
    - **`shim-verify` Conformance & Fuzzing Suite:** Automated path-escape torture, `VolumeInfo.capabilities` honesty audit, corrupt-disk fuzzing inside a capped `Job`, and throughput benchmarks.

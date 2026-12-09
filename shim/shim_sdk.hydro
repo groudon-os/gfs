@@ -1,0 +1,431 @@
+// user/gfs/shim/shim_sdk.hydro — Groudon Storage Protocol v1 Server-Side Validation & Framing SDK
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/gfs/shim/shim_sdk.hydro -o user/gfs/shim/shim_sdk.asm
+// Shared by native storage.gex and third-party Hydro and Kyogre filesystem shims.
+// Plain English inside and out. Zero C-isms. Zero arbitrary limits. Dual-arch x86_64 + aarch64.
+
+import "user/gfs/protocol/storage_protocol.hydro" as protocol
+import "user/gfs/core/format.hydro" as format
+import "user/gfs/core/crypto.asm" as crypto
+
+// Groudon canonical handle rights bits (matching src/l0_abi/types.asm)
+export const RIGHT_NONE: u32      = 0
+export const RIGHT_READ: u32      = 1 << 3   // 0x0000_0008
+export const RIGHT_WRITE: u32     = 1 << 4   // 0x0000_0010
+export const RIGHT_MAP: u32       = 1 << 5   // 0x0000_0020
+export const RIGHT_EXEC: u32      = 1 << 6   // 0x0000_0040
+export const RIGHT_INSPECT: u32   = 1 << 7   // 0x0000_0080
+export const RIGHT_CONTROL: u32   = 1 << 8   // 0x0000_0100
+export const RIGHT_ENUMERATE: u32 = 1 << 18  // 0x0004_0000
+export const RIGHT_FLUSH: u32     = 1 << 19  // 0x0008_0000
+export const RIGHT_DMA: u32       = 1 << 20  // 0x0010_0000
+
+// Fail-closed masks returned for unknown operation codes
+export const RIGHTS_UNKNOWN_OPERATION: u32     = 0xFFFF_FFFF
+export const CAPABILITY_UNKNOWN_OPERATION: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Inline frame fast-path ceiling (bytes) per Storage Protocol v1 §2
+export const INLINE_PAYLOAD_LIMIT: u32 = 3840
+
+// Caller-owned directory entry descriptor for pack_directory_entry.
+// Keeps the portable ABI within Hydro's 6-register parameter ceiling across sysv_x64 and aapcs64.
+export struct DirectoryEntrySpec
+    object_id:    u64        // +0x00 target object identifier
+    entry_cookie: u64        // +0x08 O(log N) lookup key for READ_DIRECTORY_ENTRY_NAME
+    name:         *const u8  // +0x10 pointer to UTF-8 component name bytes
+    name_bytes:   u64        // +0x18 exact UTF-8 byte length (full 64-bit, zero artificial cap)
+    kind:         u16        // +0x20 protocol.OBJECT_KIND_*
+    flags:        u16        // +0x22 caller entry flags (LIST_ENTRY_FLAG_NAME_TRUNCATED added automatically)
+    reserved:     u32        // +0x24 zero
+end
+const assert(sizeof(DirectoryEntrySpec) == 40)
+
+region text
+
+    // Validate a single directory component name against protocol confinement rules and VolumeInfo limits.
+    // Enforces:
+    //   - non-null pointers and non-empty byte_count
+    //   - byte_count <= volume_info.max_name_bytes
+    //   - rejects "." and ".."
+    //   - rejects NUL (0x00), '/' (0x2F), and every ASCII byte marked in the 128-bit forbidden_ascii_mask
+    export function validate_component_name(
+        name: *const u8,
+        byte_count: u64,
+        volume_info: *const protocol.VolumeInfo
+    ): i32
+        if (name as u64) == 0 or (volume_info as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if byte_count == 0 then
+            return format.STATUS_INVALID
+        end
+        if byte_count > volume_info.max_name_bytes then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        // Reject "." and ".." explicitly for strict path confinement
+        if byte_count == 1 and name[0] == 0x2E then
+            return format.STATUS_INVALID
+        end
+        if byte_count == 2 and name[0] == 0x2E and name[1] == 0x2E then
+            return format.STATUS_INVALID
+        end
+
+        local index: u64 = 0
+        while index < byte_count do
+            local byte_value: u8 = name[index]
+            if byte_value == 0x00 or byte_value == 0x2F then
+                return format.STATUS_INVALID
+            end
+            if protocol.ascii_char_forbidden(volume_info, byte_value) then
+                return format.STATUS_INVALID
+            end
+            index = index + 1
+        end
+
+        return format.STATUS_OK
+    end
+
+    // Validate an incoming Storage Protocol v1 request MessageHeader and total framed byte length.
+    // Checks "GSTOR001" magic, rejects MESSAGE_FLAG_REPLY on requests, and verifies payload framing bounds.
+    export function validate_request_header(
+        header: *const protocol.MessageHeader,
+        total_message_bytes: u32
+    ): i32
+        if (header as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        local header_bytes: u64 = sizeof(protocol.MessageHeader) as u64
+        if (total_message_bytes as u64) < header_bytes then
+            return format.STATUS_INVALID
+        end
+        if not protocol.check_protocol_magic(header as *const u8) then
+            return format.STATUS_INVALID
+        end
+        if (header.flags & protocol.MESSAGE_FLAG_REPLY) ~= 0 then
+            return format.STATUS_INVALID
+        end
+        local required_total: u64 = header_bytes + (header.payload_bytes as u64)
+        if required_total > (total_message_bytes as u64) then
+            return format.STATUS_INVALID
+        end
+        return format.STATUS_OK
+    end
+
+    // Map every Storage Protocol v1 OPERATION_* to its minimum required Groudon RIGHT_* bitmask.
+    // Unknown operations fail closed by returning RIGHTS_UNKNOWN_OPERATION (0xFFFF_FFFF).
+    export function operation_required_rights(operation: u16): u32
+        // Tier 0 — Read-Only Tree
+        if operation == protocol.OPERATION_GET_VOLUME_INFO then
+            return RIGHT_INSPECT
+        elseif operation == protocol.OPERATION_OPEN_CHILD then
+            return RIGHT_READ
+        elseif operation == protocol.OPERATION_CLOSE_OBJECT then
+            return RIGHT_NONE
+        elseif operation == protocol.OPERATION_GET_OBJECT_INFO then
+            return RIGHT_INSPECT
+        elseif operation == protocol.OPERATION_LIST_DIRECTORY then
+            return RIGHT_ENUMERATE
+        elseif operation == protocol.OPERATION_READ_BYTES then
+            return RIGHT_READ
+        elseif operation == protocol.OPERATION_READ_SYMBOLIC_LINK then
+            return RIGHT_READ
+        elseif operation == protocol.OPERATION_READ_DIRECTORY_ENTRY_NAME then
+            return RIGHT_ENUMERATE
+        elseif operation == protocol.OPERATION_DERIVE_ROOT then
+            return RIGHT_NONE
+        elseif operation == protocol.OPERATION_REGISTER_SLAB then
+            return RIGHT_NONE
+        elseif operation == protocol.OPERATION_UNREGISTER_SLAB then
+            return RIGHT_NONE
+        elseif operation == protocol.OPERATION_MAP_AS_MEMORY then
+            return RIGHT_READ
+        elseif operation == protocol.OPERATION_UNMOUNT then
+            return RIGHT_FLUSH
+
+        // Tier 1 — Mutable Tree
+        elseif operation == protocol.OPERATION_WRITE_BYTES then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_SET_FILE_SIZE then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_CREATE_OBJECT then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_DELETE_CHILD then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_RENAME_CHILD then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_SET_OBJECT_INFO then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_FLUSH then
+            return RIGHT_FLUSH
+
+        // Tier 2 — Transactions, Attributes & High-IOPS Rings
+        elseif operation == protocol.OPERATION_TRANSACTION_BEGIN then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_TRANSACTION_COMMIT then
+            return RIGHT_WRITE | RIGHT_FLUSH
+        elseif operation == protocol.OPERATION_TRANSACTION_ABORT then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_ATTRIBUTE_LIST then
+            return RIGHT_INSPECT
+        elseif operation == protocol.OPERATION_ATTRIBUTE_GET then
+            return RIGHT_INSPECT
+        elseif operation == protocol.OPERATION_ATTRIBUTE_SET then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_ATTRIBUTE_DELETE then
+            return RIGHT_WRITE
+        elseif operation == protocol.OPERATION_ATTACH_RINGS then
+            return RIGHT_READ
+
+        // Tier 3 — CoW, Snapshots, Verification & Extent Leases
+        elseif operation == protocol.OPERATION_CLONE_RANGE then
+            return RIGHT_READ | RIGHT_WRITE
+        elseif operation == protocol.OPERATION_SNAPSHOT_CONTROL then
+            return RIGHT_WRITE | RIGHT_FLUSH
+        elseif operation == protocol.OPERATION_VERIFY_INTEGRITY then
+            return RIGHT_READ | RIGHT_INSPECT
+        elseif operation == protocol.OPERATION_ACQUIRE_EXTENT_LEASE then
+            return RIGHT_READ
+        end
+
+        return RIGHTS_UNKNOWN_OPERATION
+    end
+
+    // Map every Storage Protocol v1 OPERATION_* to its required VolumeInfo.capabilities bitmask.
+    // Mandatory Tier 0 operations return 0. Optional and Tier 1/2/3 operations return their exact
+    // CAPABILITY_* requirement so unimplemented tiers deterministically fail with STATUS_UNSUPPORTED.
+    export function operation_required_capability(operation: u16): u64
+        // Mandatory Tier 0 operations (always required on every Storage Protocol v1 provider)
+        if operation == protocol.OPERATION_GET_VOLUME_INFO
+            or operation == protocol.OPERATION_OPEN_CHILD
+            or operation == protocol.OPERATION_CLOSE_OBJECT
+            or operation == protocol.OPERATION_GET_OBJECT_INFO
+            or operation == protocol.OPERATION_LIST_DIRECTORY
+            or operation == protocol.OPERATION_READ_BYTES
+            or operation == protocol.OPERATION_READ_DIRECTORY_ENTRY_NAME
+            or operation == protocol.OPERATION_DERIVE_ROOT
+            or operation == protocol.OPERATION_REGISTER_SLAB
+            or operation == protocol.OPERATION_UNREGISTER_SLAB
+            or operation == protocol.OPERATION_UNMOUNT then
+            return 0
+
+        // Optional Tier 0 extensions
+        elseif operation == protocol.OPERATION_READ_SYMBOLIC_LINK then
+            return protocol.CAPABILITY_SYMBOLIC_LINKS_READ
+        elseif operation == protocol.OPERATION_MAP_AS_MEMORY then
+            return protocol.CAPABILITY_DIRECT_MEMORY_MAP
+
+        // Tier 1 — Mutable Tree
+        elseif operation == protocol.OPERATION_WRITE_BYTES
+            or operation == protocol.OPERATION_SET_FILE_SIZE
+            or operation == protocol.OPERATION_CREATE_OBJECT
+            or operation == protocol.OPERATION_DELETE_CHILD
+            or operation == protocol.OPERATION_RENAME_CHILD
+            or operation == protocol.OPERATION_SET_OBJECT_INFO then
+            return protocol.CAPABILITY_WRITABLE
+        elseif operation == protocol.OPERATION_FLUSH then
+            return protocol.CAPABILITY_DURABLE_FLUSH
+
+        // Tier 2 — Transactions, Attributes & High-IOPS Rings
+        elseif operation == protocol.OPERATION_TRANSACTION_BEGIN
+            or operation == protocol.OPERATION_TRANSACTION_COMMIT
+            or operation == protocol.OPERATION_TRANSACTION_ABORT then
+            return protocol.CAPABILITY_ATOMIC_TRANSACTION
+        elseif operation == protocol.OPERATION_ATTRIBUTE_LIST
+            or operation == protocol.OPERATION_ATTRIBUTE_GET then
+            return protocol.CAPABILITY_ATTRIBUTES
+        elseif operation == protocol.OPERATION_ATTRIBUTE_SET
+            or operation == protocol.OPERATION_ATTRIBUTE_DELETE then
+            return protocol.CAPABILITY_ATTRIBUTES | protocol.CAPABILITY_WRITABLE
+        elseif operation == protocol.OPERATION_ATTACH_RINGS then
+            return protocol.CAPABILITY_SHARED_RINGS
+
+        // Tier 3 — CoW, Snapshots, Verification & Extent Leases
+        elseif operation == protocol.OPERATION_CLONE_RANGE then
+            return protocol.CAPABILITY_CLONE_RANGE | protocol.CAPABILITY_WRITABLE
+        elseif operation == protocol.OPERATION_SNAPSHOT_CONTROL then
+            return protocol.CAPABILITY_SNAPSHOTS
+        elseif operation == protocol.OPERATION_VERIFY_INTEGRITY then
+            return protocol.CAPABILITY_DATA_CHECKSUMS
+        elseif operation == protocol.OPERATION_ACQUIRE_EXTENT_LEASE then
+            return protocol.CAPABILITY_EXTENT_LEASES
+        end
+
+        return CAPABILITY_UNKNOWN_OPERATION
+    end
+
+    // Monotonically attenuate a capability rights ceiling with a caller-requested mask.
+    export function attenuate_rights(rights_ceiling: u32, requested_rights: u32): u32
+        return rights_ceiling & requested_rights
+    end
+
+    // Verify both honest volume capability support and session rights ceiling for an operation.
+    // Returns STATUS_UNSUPPORTED when the capability is absent, STATUS_ACCESS_DENIED when rights lack.
+    export function check_operation_access(
+        operation: u16,
+        session_rights: u32,
+        volume_capabilities: u64
+    ): i32
+        local required_capability: u64 = operation_required_capability(operation)
+        if required_capability == CAPABILITY_UNKNOWN_OPERATION then
+            return format.STATUS_UNSUPPORTED
+        end
+        if (volume_capabilities & required_capability) ~= required_capability then
+            return format.STATUS_UNSUPPORTED
+        end
+        local required_rights: u32 = operation_required_rights(operation)
+        if required_rights == RIGHTS_UNKNOWN_OPERATION then
+            return format.STATUS_UNSUPPORTED
+        end
+        if (session_rights & required_rights) ~= required_rights then
+            return format.STATUS_ACCESS_DENIED
+        end
+        return format.STATUS_OK
+    end
+
+    // Populate a Storage Protocol v1 reply MessageHeader from the matching request header.
+    // Writes "GSTOR001" magic, echoes request_id/object_id/transaction_id/operation, and sets MESSAGE_FLAG_REPLY.
+    export function write_reply_header(
+        reply: *protocol.MessageHeader,
+        request: *const protocol.MessageHeader,
+        status: i32,
+        payload_bytes: u32,
+        auxiliary: u32
+    )
+        if (reply as u64) == 0 then
+            return
+        end
+        protocol.write_protocol_magic(reply as *u8)
+        if (request as u64) ~= 0 then
+            reply.request_id = request.request_id
+            reply.object_id = request.object_id
+            reply.transaction_id = request.transaction_id
+            reply.operation = request.operation
+        else
+            reply.request_id = 0
+            reply.object_id = 0
+            reply.transaction_id = 0
+            reply.operation = 0
+        end
+        reply.flags = protocol.MESSAGE_FLAG_REPLY
+        reply.status = status
+        reply.payload_bytes = payload_bytes
+        reply.auxiliary = auxiliary
+    end
+
+    // Encode VolumeInfo followed immediately by variable-length UTF-8 format_name bytes.
+    // Returns total encoded byte count (>= 112) on success, or negative STATUS_* on error.
+    export function encode_volume_info_reply(
+        volume_info: *const protocol.VolumeInfo,
+        format_name: *const u8,
+        format_name_bytes: u32,
+        out_buffer: *u8,
+        buffer_capacity: u32
+    ): i32
+        if (volume_info as u64) == 0 or (out_buffer as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if format_name_bytes > 0 and (format_name as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        local header_bytes: u64 = sizeof(protocol.VolumeInfo) as u64
+        local total_bytes: u64 = header_bytes + (format_name_bytes as u64)
+        if total_bytes > (buffer_capacity as u64) then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        if total_bytes > 0x7FFF_FFFF then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        crypto.copy_bytes(out_buffer, volume_info as *const u8, header_bytes)
+
+        // Ensure wire VolumeInfo.format_name_bytes matches the trailing UTF-8 byte count
+        local out_info: *protocol.VolumeInfo = out_buffer as *protocol.VolumeInfo
+        out_info.format_name_bytes = format_name_bytes
+
+        if format_name_bytes > 0 then
+            local name_destination: *u8 = ((out_buffer as u64) + header_bytes) as *u8
+            crypto.copy_bytes(name_destination, format_name, format_name_bytes as u64)
+        end
+
+        return total_bytes as i32
+    end
+
+    // Pack an 8-byte-aligned DirectoryListEntry + inline UTF-8 name into out_buffer at *cursor_offset.
+    // Automatically truncates inline bytes and sets LIST_ENTRY_FLAG_NAME_TRUNCATED when the full name
+    // exceeds the remaining 8-byte-aligned buffer space, preserving exact full name_bytes and entry_cookie
+    // for follow-up OPERATION_READ_DIRECTORY_ENTRY_NAME fetches.
+    export function pack_directory_entry(
+        out_buffer: *u8,
+        buffer_capacity: u32,
+        cursor_offset: *u32,
+        entry: *const DirectoryEntrySpec
+    ): i32
+        if (out_buffer as u64) == 0 or (cursor_offset as u64) == 0 or (entry as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if entry.name_bytes == 0 or (entry.name as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        local current_offset: u64 = cursor_offset[0] as u64
+        if current_offset > (buffer_capacity as u64) then
+            return format.STATUS_INVALID
+        end
+
+        local start_offset: u64 = format.align_up_8(current_offset)
+        local header_bytes: u64 = sizeof(protocol.DirectoryListEntry) as u64
+        if start_offset + header_bytes > (buffer_capacity as u64) then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        // Zero any pre-entry alignment gap if caller supplied an unaligned cursor
+        if start_offset > current_offset then
+            local gap_ptr: *u8 = ((out_buffer as u64) + current_offset) as *u8
+            crypto.zero_bytes(gap_ptr, start_offset - current_offset)
+        end
+
+        // Compute maximum 8-byte-aligned space available for inline name bytes inside buffer_capacity
+        local remaining_bytes: u64 = (buffer_capacity as u64) - (start_offset + header_bytes)
+        local max_inline_aligned: u64 = remaining_bytes & 0xFFFF_FFFF_FFFF_FFF8
+
+        local inline_bytes: u64 = entry.name_bytes
+        local entry_flags: u16 = entry.flags
+
+        if entry.name_bytes > max_inline_aligned then
+            inline_bytes = max_inline_aligned
+            // Avoid splitting a multi-byte UTF-8 sequence when truncating inline preview
+            while inline_bytes > 0 and (entry.name[inline_bytes] & 0xC0) == 0x80 do
+                inline_bytes = inline_bytes - 1
+            end
+            entry_flags = entry_flags | protocol.LIST_ENTRY_FLAG_NAME_TRUNCATED
+        end
+
+        local padded_name_bytes: u64 = format.align_up_8(inline_bytes)
+        local record_end: u64 = start_offset + header_bytes + padded_name_bytes
+        if record_end > (buffer_capacity as u64) then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local header_out: *protocol.DirectoryListEntry = ((out_buffer as u64) + start_offset) as *protocol.DirectoryListEntry
+        header_out.object_id = entry.object_id
+        header_out.entry_cookie = entry.entry_cookie
+        header_out.name_bytes = entry.name_bytes
+        header_out.inline_name_bytes = inline_bytes as u32
+        header_out.kind = entry.kind
+        header_out.flags = entry_flags
+
+        local name_destination: *u8 = ((out_buffer as u64) + start_offset + header_bytes) as *u8
+        if inline_bytes > 0 then
+            crypto.copy_bytes(name_destination, entry.name, inline_bytes)
+        end
+        if padded_name_bytes > inline_bytes then
+            local pad_ptr: *u8 = ((name_destination as u64) + inline_bytes) as *u8
+            crypto.zero_bytes(pad_ptr, padded_name_bytes - inline_bytes)
+        end
+
+        cursor_offset[0] = record_end as u32
+        return format.STATUS_OK
+    end
+
+end

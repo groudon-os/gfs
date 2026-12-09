@@ -1,0 +1,26 @@
+# user/gfs/shim/examples/virtiofs.shim/shim.toml — QEMU / KVM virtio-fs Host Bridge Shim Manifest
+# Exposes a QEMU virtio-fs shared host directory over Groudon Storage Protocol v1 with zero kernel VFS.
+
+[shim]
+name = "VirtIO-FS Host Bridge"
+identifier = "groudon.shim.virtiofs"
+summary = "Sandboxed Tier-2 QEMU/KVM virtio-fs host-filesystem bridge over Storage Protocol v1"
+format_name = "virtiofs"
+runtime = "native"
+entry = "main.gex"
+protocol_version = 1
+profile_tier = 2
+source_kind = "device"
+
+[match]
+# VirtIO 1.2 device type 26 (virtio-fs), PCI vendor 0x1AF4, modern PCI device ID 0x105A (0x1040 + 26)
+virtio_device_type = 26
+pci_vendor_id = "0x1AF4"
+pci_device_ids = ["0x105A"]
+
+[sandbox]
+memory = "32M"
+dma = "8M"
+probe_timeout_ms = 1000
+default_rights = ["read", "write", "inspect", "enumerate", "flush"]
+noexec = true

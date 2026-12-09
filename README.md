@@ -20,7 +20,7 @@ Built in **Hydro** (`.hydro` → portable Kyogre `.asm`) and **Kyogre assembly**
 - `core/` — Freestanding GFS v1 engine in Hydro + Kyogre `.asm` (`format`, `crypto`, `tree`, `allocator`, `volume`)
 - `protocol/` — Open Storage Provider Protocol (`OSP v1`) wire types and framing
 - `service/` — `storage.gex` (GFS volume service) and `volumes.gex` (zero-trust volume/shim supervisor)
-- `shim/` — 6-callback `libshim` SDK (Hydro, Kahlua, and Primal C FUSE adapter) + reference shims
+- `shim/` — 6-callback shim SDK (Hydro, Kyogre, and Kahlua) + reference shims
 - `tests/` — Host deterministic simulation, fault-injection, and conformance tests
 - `tools/` — Portable host CLI (`gfs_tool.py`: `format`, `pack`, `unpack`, `list`, `read`, `verify`, `inspect`)
 
