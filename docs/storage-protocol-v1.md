@@ -314,9 +314,9 @@ const assert(sizeof(SetObjectInfoRequest) == 48)
 ## 5. Sandboxed Auto-Mount, `.shim` Bundles & Ecosystem SDK
 
 1. **Zero-Trust `volumes.gex` Pipeline:**
-   - `overseer.gex` stays minimal and grants raw disk `BlockVolume` handles + `/drivers/storage` read-only directory to `volumes.gex`.
+   - `overseer.gex` stays minimal and grants raw disk `BlockVolume` handles + `/System/Shims` read-only directory to `volumes.gex`.
    - `volumes.gex` spawns a disposable `partition_scanner.gex` `Job` (`2 MiB` RAM, `500 ms` timeout) to discover GPT/MBR partition slices.
-   - `volumes.gex` matches partition GPT GUIDs + static magic bytes declared in `/drivers/storage/<Name>.shim/shim.toml` **before executing any untrusted parser code**.
+   - `volumes.gex` matches partition GPT GUIDs + static magic bytes declared in `/System/Shims/<Name>.shim/shim.toml` **before executing any untrusted parser code**.
    - Each mounted volume runs its shim in an isolated `Job` holding **only** its partition-confined `BlockVolume` (removable media strips `RIGHT_EXEC`) and its Storage Protocol `ChannelEnd`.
 2. **App-Local Zero-Privilege Mounts:**
    - Archives (`.tar`, `.zip`, `.iso`, `GRD1`) and cloud shares (`s3://`, `sftp://`) launch directly in a child `Job` holding only a single read-only `File` handle or `network` `ChannelEnd` — zero global mount table, instant teardown on close.

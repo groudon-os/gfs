@@ -1692,6 +1692,92 @@ class VolumeBuilder:
             modified_nanoseconds=modified_nanoseconds,
         )
 
+    def seed_directory(
+        self,
+        dst_rel_path: str,
+        src_dir: Union[str, os.PathLike[str]],
+        immutable: bool = False,
+    ) -> int:
+        """Recursively stage host directory src_dir into dst_rel_path (skipping '.git')."""
+        src_dir_str = os.fspath(src_dir)
+        if not os.path.exists(src_dir_str):
+            raise FileNotFoundError(f"Seed source directory does not exist: {src_dir_str}")
+        if not os.path.isdir(src_dir_str):
+            raise NotADirectoryError(f"Seed source is not a directory: {src_dir_str}")
+
+        segments = split_volume_path(dst_rel_path)
+        if not segments:
+            raise ValueError(f"Directory path must not be empty or root: {dst_rel_path!r}")
+
+        src_stat = os.stat(src_dir_str)
+        obj_flags = OBJECT_FLAG_IMMUTABLE if immutable else 0
+        parent_id = self._ensure_directory_segments(segments[:-1])
+        dst_name = segments[-1]
+        parent_obj = self.objects[parent_id]
+        existing_id = parent_obj.children.get(dst_name)
+        if existing_id is not None:
+            existing_obj = self.objects[existing_id]
+            if existing_obj.kind != OBJECT_KIND_DIRECTORY:
+                raise ValueError(
+                    f"Cannot seed directory into {dst_rel_path!r}: collides with existing file"
+                )
+            dst_dir_id = existing_id
+            if obj_flags:
+                existing_obj.flags |= obj_flags
+        else:
+            dst_dir_id = self.create_directory(
+                parent_id,
+                dst_name,
+                flags=obj_flags,
+                created_nanoseconds=src_stat.st_mtime_ns,
+                modified_nanoseconds=src_stat.st_mtime_ns,
+            )
+
+        stack: List[Tuple[str, int]] = [(src_dir_str, dst_dir_id)]
+        while stack:
+            current_path, current_dir_id = stack.pop()
+            with os.scandir(current_path) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+            for entry in entries:
+                if entry.name == ".git":
+                    continue
+                entry_stat = entry.stat(follow_symlinks=False)
+                name_bytes = entry.name.encode("utf-8")
+                if entry.is_dir(follow_symlinks=False):
+                    current_obj = self.objects[current_dir_id]
+                    existing_child_id = current_obj.children.get(name_bytes)
+                    if existing_child_id is not None:
+                        existing_child = self.objects[existing_child_id]
+                        if existing_child.kind != OBJECT_KIND_DIRECTORY:
+                            raise ValueError(
+                                f"Cannot create directory {entry.name!r}: collides with existing file"
+                            )
+                        child_id = existing_child_id
+                        if obj_flags:
+                            existing_child.flags |= obj_flags
+                    else:
+                        child_id = self.create_directory(
+                            current_dir_id,
+                            name_bytes,
+                            flags=obj_flags,
+                            created_nanoseconds=entry_stat.st_mtime_ns,
+                            modified_nanoseconds=entry_stat.st_mtime_ns,
+                        )
+                    stack.append((entry.path, child_id))
+                elif entry.is_file(follow_symlinks=False):
+                    self.create_file(
+                        current_dir_id,
+                        name_bytes,
+                        source_host_path=entry.path,
+                        size_bytes=entry_stat.st_size,
+                        flags=obj_flags,
+                        created_nanoseconds=entry_stat.st_mtime_ns,
+                        modified_nanoseconds=entry_stat.st_mtime_ns,
+                    )
+                else:
+                    raise ValueError(f"Unsupported non-regular filesystem entry: {entry.path}")
+        return dst_dir_id
+
     def set_immutable(self, path: str, *, require_directory: bool = False) -> int:
         """Mark a staged file or directory at path with OBJECT_FLAG_IMMUTABLE."""
         object_id = self.resolve_path(path)
@@ -2135,6 +2221,8 @@ def build_gfs_image(
     mkdir_paths: Sequence[str] = (),
     seeds: Sequence[Tuple[str, Union[bytes, bytearray, str, os.PathLike[str]]]] = (),
     readonly_seeds: Sequence[Tuple[str, Union[bytes, bytearray, str, os.PathLike[str]]]] = (),
+    seed_dirs: Sequence[Tuple[str, Union[str, os.PathLike[str]]]] = (),
+    seed_dirs_ro: Sequence[Tuple[str, Union[str, os.PathLike[str]]]] = (),
     immutable_paths: Iterable[str] = (),
     immutable_dirs: Iterable[str] = (),
 ) -> Superblock:
@@ -2160,6 +2248,10 @@ def build_gfs_image(
         builder.pack_host_directory(source_dir)
     for rel_dir in mkdir_paths:
         builder.ensure_directory(rel_dir)
+    for dst_rel_path, host_dir in seed_dirs:
+        builder.seed_directory(dst_rel_path, host_dir, immutable=False)
+    for dst_rel_path, host_dir in seed_dirs_ro:
+        builder.seed_directory(dst_rel_path, host_dir, immutable=True)
     _stage_seed_entries(builder, seeds, immutable=False)
     _stage_seed_entries(builder, readonly_seeds, immutable=True)
     for rel_path in immutable_paths:
@@ -3514,11 +3606,17 @@ def _parse_seed_specs(specs: Sequence[str]) -> List[Tuple[str, str]]:
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
-    if args.source_dir is None and not (args.mkdir or args.seed or args.seed_ro):
-        raise ValueError("pack requires a source_dir or at least one of --mkdir, --seed, or --seed-ro")
+    if args.source_dir is None and not (
+        args.mkdir or args.seed or args.seed_ro or args.seed_dir or args.seed_dir_ro
+    ):
+        raise ValueError(
+            "pack requires a source_dir or at least one of --mkdir, --seed, --seed-ro, --seed-dir, or --seed-dir-ro"
+        )
     size_bytes = parse_byte_size(args.size) if args.size is not None else None
     seeds = _parse_seed_specs(args.seed)
     readonly_seeds = _parse_seed_specs(args.seed_ro)
+    seed_dirs = _parse_seed_specs(args.seed_dir)
+    seed_dirs_ro = _parse_seed_specs(args.seed_dir_ro)
     sb = build_gfs_image(
         args.image,
         size_bytes=size_bytes,
@@ -3529,6 +3627,8 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         mkdir_paths=args.mkdir,
         seeds=seeds,
         readonly_seeds=readonly_seeds,
+        seed_dirs=seed_dirs,
+        seed_dirs_ro=seed_dirs_ro,
         immutable_paths=args.immutable,
     )
     if args.source_dir is not None:
@@ -3704,6 +3804,24 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="DST=SRC",
         help="Copy host file SRC to volume path DST and mark it immutable (OBJECT_FLAG_IMMUTABLE); repeatable",
+    )
+    p_pack.add_argument(
+        "--seed-dir",
+        dest="seed_dir",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="DST=SRC_DIR",
+        help="Recursively copy host directory SRC_DIR to volume path DST (skipping .git); repeatable",
+    )
+    p_pack.add_argument(
+        "--seed-dir-ro",
+        dest="seed_dir_ro",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="DST=SRC_DIR",
+        help="Recursively copy host directory SRC_DIR to volume path DST (skipping .git) and mark DST and all descendants immutable; repeatable",
     )
     p_pack.set_defaults(handler=_cmd_pack)
 

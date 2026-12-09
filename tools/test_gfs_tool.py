@@ -1084,12 +1084,219 @@ class TestSeedingAndImmutability(unittest.TestCase):
                 obj, _ = reader.get_object_record(reader.resolve_path(mut))
                 self.assertEqual(obj.flags & gfs.OBJECT_FLAG_IMMUTABLE, 0)
 
+    def test_cli_seed_dir_and_seed_dir_ro_app_bundle(self) -> None:
+        showcase_src = Path(self.tmp_dir) / "Showcase.app"
+        (showcase_src / "assets").mkdir(parents=True)
+        (showcase_src / ".git" / "refs").mkdir(parents=True)
+
+        bundle_files = {
+            "app.toml": b'[app]\nname = "Showcase"\nidentifier = "org.groudon.showcase"\nruntime = "kahlua"\n',
+            "icon.gvec": b"gvec 1\nrect 0 0 64 64\n",
+            "view.uiml": b"<Window title=\"Showcase\"><VBox><Label text=\"Hello\" /></VBox></Window>\n",
+            "style.css": b"Window { background: #1e1e2e; }\n",
+            "main.lua": b'print("Showcase launched")\n',
+            "README.md": b"# Showcase\nMust NOT be silently skipped by seed_directory.\n",
+            "assets/banner.gvec": b"gvec 1\n" + (b"rect 0 0 128 32\n" * 400),  # > 4096 B extent-backed
+        }
+        for rel_path, content in bundle_files.items():
+            (showcase_src / rel_path).write_bytes(content)
+        (showcase_src / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+        (showcase_src / ".git" / "config").write_bytes(b"[core]\n\trepositoryformatversion = 0\n")
+        (showcase_src / ".git" / "refs" / "keep").write_bytes(b"skip-me\n")
+
+        notes_src = Path(self.tmp_dir) / "Notes.app"
+        notes_src.mkdir()
+        (notes_src / "app.toml").write_bytes(b'[app]\nname = "Notes"\n')
+        (notes_src / ".git").write_bytes(b"gitdir: ../../.git/modules/notes\n")
+
+        samples_src = Path(self.tmp_dir) / "Samples"
+        (samples_src / "templates").mkdir(parents=True)
+        (samples_src / "LICENSE").write_bytes(b"MIT\n")
+        (samples_src / "templates" / "note.txt").write_bytes(b"Editable user sample\n")
+        (samples_src / ".git").write_bytes(b"gitdir: ../.git/modules/samples\n")
+        (samples_src / "templates" / ".git").mkdir()
+        (samples_src / "templates" / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+
+        img = os.path.join(self.tmp_dir, "bundles_seeded.img")
+        res = run_cli(
+            "pack",
+            img,
+            "--size",
+            "4M",
+            "--label",
+            "BundleDisk",
+            "--seed-dir-ro",
+            f"Applications/Showcase.app={showcase_src}",
+            "--seed-dir-ro",
+            f"Applications/Notes.app={notes_src}",
+            "--seed-dir",
+            f"Users/Guest/Samples={samples_src}",
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr.decode())
+
+        report = gfs.verify_volume(img)
+        self.assertTrue(report.ok, msg=report.errors)
+        self.assertEqual(report.errors, [])
+        self.assertEqual(
+            report.reserved_blocks + report.allocated_blocks + report.free_blocks,
+            report.total_blocks,
+        )
+
+        with gfs.VolumeReader(img) as reader:
+            self.assertEqual(reader.get_volume_label(), "BundleDisk")
+
+            # Verify every file and subdirectory in Applications/Showcase.app exists, matches bytes, and is immutable
+            for imm_dir in (
+                "/Applications/Showcase.app",
+                "/Applications/Showcase.app/assets",
+                "/Applications/Notes.app",
+            ):
+                obj, _ = reader.get_object_record(reader.resolve_path(imm_dir))
+                self.assertEqual(obj.kind, gfs.OBJECT_KIND_DIRECTORY)
+                self.assertTrue(
+                    obj.flags & gfs.OBJECT_FLAG_IMMUTABLE,
+                    msg=f"Expected OBJECT_FLAG_IMMUTABLE on {imm_dir}, got flags={obj.flags:#x}",
+                )
+
+            for rel_path, expected_bytes in bundle_files.items():
+                vol_path = f"/Applications/Showcase.app/{rel_path}"
+                fid = reader.resolve_path(vol_path)
+                obj, _ = reader.get_object_record(fid)
+                self.assertEqual(obj.kind, gfs.OBJECT_KIND_FILE)
+                self.assertTrue(
+                    obj.flags & gfs.OBJECT_FLAG_IMMUTABLE,
+                    msg=f"Expected OBJECT_FLAG_IMMUTABLE on {vol_path}, got flags={obj.flags:#x}",
+                )
+                self.assertEqual(reader.read_file_bytes(fid), expected_bytes)
+
+            # Extent-backed asset inside --seed-dir-ro preserves both non-inline and immutable flags
+            banner_obj, _ = reader.get_object_record(reader.resolve_path("/Applications/Showcase.app/assets/banner.gvec"))
+            self.assertEqual(banner_obj.flags & gfs.OBJECT_FLAG_INLINE_DATA, 0)
+            self.assertTrue(banner_obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+
+            # Notes.app (second repeatable --seed-dir-ro)
+            notes_toml_id = reader.resolve_path("/Applications/Notes.app/app.toml")
+            notes_toml_obj, _ = reader.get_object_record(notes_toml_id)
+            self.assertTrue(notes_toml_obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+            self.assertEqual(reader.read_file_bytes(notes_toml_id), b'[app]\nname = "Notes"\n')
+
+            # Auto-created parent /Applications is not marked immutable by --seed-dir-ro on a child
+            apps_parent_obj, _ = reader.get_object_record(reader.resolve_path("/Applications"))
+            self.assertEqual(apps_parent_obj.flags & gfs.OBJECT_FLAG_IMMUTABLE, 0)
+
+            # Mutable --seed-dir tree has exact contents and NO OBJECT_FLAG_IMMUTABLE
+            for mut_path in (
+                "/Users",
+                "/Users/Guest",
+                "/Users/Guest/Samples",
+                "/Users/Guest/Samples/templates",
+                "/Users/Guest/Samples/LICENSE",
+                "/Users/Guest/Samples/templates/note.txt",
+            ):
+                obj, _ = reader.get_object_record(reader.resolve_path(mut_path))
+                self.assertEqual(
+                    obj.flags & gfs.OBJECT_FLAG_IMMUTABLE,
+                    0,
+                    msg=f"Unexpected OBJECT_FLAG_IMMUTABLE on {mut_path}",
+                )
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/Users/Guest/Samples/LICENSE")), b"MIT\n")
+            self.assertEqual(
+                reader.read_file_bytes(reader.resolve_path("/Users/Guest/Samples/templates/note.txt")),
+                b"Editable user sample\n",
+            )
+
+            # Verify .git directories and .git submodule files were skipped at every depth
+            for skipped in (
+                "/Applications/Showcase.app/.git",
+                "/Applications/Notes.app/.git",
+                "/Users/Guest/Samples/.git",
+                "/Users/Guest/Samples/templates/.git",
+            ):
+                with self.assertRaises(FileNotFoundError, msg=f"Expected {skipped} to be skipped"):
+                    reader.resolve_path(skipped)
+
+        stat_bundle = run_cli("stat", img, "/Applications/Showcase.app")
+        self.assertEqual(stat_bundle.returncode, 0, msg=stat_bundle.stderr.decode())
+        self.assertIn("immutable", stat_bundle.stdout.decode())
+
+        cat_lua = run_cli("cat", img, "/Applications/Showcase.app/main.lua")
+        self.assertEqual(cat_lua.returncode, 0, msg=cat_lua.stderr.decode())
+        self.assertEqual(cat_lua.stdout, bundle_files["main.lua"])
+
+    def test_python_api_seed_dirs_and_seed_directory_helper(self) -> None:
+        ro_bundle = Path(self.tmp_dir) / "Demo.app"
+        (ro_bundle / "sub").mkdir(parents=True)
+        (ro_bundle / "app.toml").write_bytes(b'[app]\nname = "Demo"\n')
+        (ro_bundle / "sub" / "main.lua").write_bytes(b"return 1\n")
+        (ro_bundle / ".git").mkdir()
+        (ro_bundle / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+
+        rw_dir = Path(self.tmp_dir) / "Docs"
+        rw_dir.mkdir()
+        (rw_dir / "welcome.txt").write_bytes(b"welcome\n")
+
+        img = Path(self.tmp_dir) / "api_seed_dirs.img"
+        sb = gfs.build_gfs_image(
+            img,
+            total_blocks=1024,
+            label="SeedDirsAPI",
+            seed_dirs=[("Users/Docs", rw_dir)],
+            seed_dirs_ro=[("Applications/Demo.app", ro_bundle)],
+        )
+        self.assertEqual(sb.total_blocks, 1024)
+
+        summary = gfs.verify_volume(img)
+        self.assertTrue(summary.ok, msg=summary.errors)
+        self.assertEqual(
+            summary.reserved_blocks + summary.allocated_blocks + summary.free_blocks,
+            summary.total_blocks,
+        )
+
+        with gfs.VolumeReader(img) as reader:
+            for imm in (
+                "/Applications/Demo.app",
+                "/Applications/Demo.app/app.toml",
+                "/Applications/Demo.app/sub",
+                "/Applications/Demo.app/sub/main.lua",
+            ):
+                obj, _ = reader.get_object_record(reader.resolve_path(imm))
+                self.assertTrue(obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+            for mut in ("/Users/Docs", "/Users/Docs/welcome.txt"):
+                obj, _ = reader.get_object_record(reader.resolve_path(mut))
+                self.assertEqual(obj.flags & gfs.OBJECT_FLAG_IMMUTABLE, 0)
+            with self.assertRaises(FileNotFoundError):
+                reader.resolve_path("/Applications/Demo.app/.git")
+
+        # Direct VolumeBuilder.seed_directory helper with Path argument
+        img2 = Path(self.tmp_dir) / "builder_seed_dir.img"
+        builder = gfs.VolumeBuilder(label="DirectHelper")
+        dir_id = builder.seed_directory("Applications/Demo.app", ro_bundle, immutable=True)
+        self.assertGreater(dir_id, gfs.ROOT_DIRECTORY_ID)
+        builder.write_image(img2)
+        report2 = gfs.verify_volume(img2)
+        self.assertTrue(report2.ok, msg=report2.errors)
+        with gfs.VolumeReader(img2) as reader:
+            self.assertEqual(reader.resolve_path("/Applications/Demo.app"), dir_id)
+            obj, _ = reader.get_object_record(dir_id)
+            self.assertTrue(obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+
     def test_seeding_and_immutability_error_cases(self) -> None:
         img = os.path.join(self.tmp_dir, "err.img")
+        plain_file = Path(self.tmp_dir) / "not_a_dir.txt"
+        plain_file.write_bytes(b"hello")
         # pack with neither source_dir nor seeding flags -> error
         self.assertEqual(run_cli("pack", img).returncode, 1)
-        # malformed --seed without '=' -> error
+        # malformed --seed / --seed-dir / --seed-dir-ro without '=' -> error
         self.assertEqual(run_cli("pack", img, "--seed", "no_equals_here").returncode, 1)
+        self.assertEqual(run_cli("pack", img, "--seed-dir", "no_equals_here").returncode, 1)
+        self.assertEqual(run_cli("pack", img, "--seed-dir-ro", "no_equals_here").returncode, 1)
+        # --seed-dir targeting missing dir or regular file -> error
+        self.assertEqual(run_cli("pack", img, "--seed-dir", f"dst={self.tmp_dir}/missing_src").returncode, 1)
+        self.assertEqual(run_cli("pack", img, "--seed-dir-ro", f"dst={plain_file}").returncode, 1)
+        with self.assertRaises(FileNotFoundError):
+            gfs.build_gfs_image(img, seed_dirs=[("dst", Path(self.tmp_dir) / "missing_src")])
+        with self.assertRaises(NotADirectoryError):
+            gfs.build_gfs_image(img, seed_dirs_ro=[("dst", plain_file)])
         # --immutable targeting non-existent path -> error
         self.assertEqual(run_cli("pack", img, "--mkdir", "home", "--immutable", "missing_dir").returncode, 1)
         # immutable_dirs targeting a regular file -> NotADirectoryError
