@@ -1278,9 +1278,9 @@ region text, exec, align=16
                     invoke align_up_page
                     mem64[stack + frame.map_len] = r0
 
+                    a2 := r0
                     a0 = sc.SYS_VMOBJ_CREATE
                     movi @a1, H_SELF_JOB
-                    a2 := r0
                     a3 = 0
                     a4 = 0
                     a5 = 0
@@ -1566,9 +1566,9 @@ region text, exec, align=16
                 addr @t0, io_bounce_vmo_h
                 mem64[t0] = r0
 
+                a2 := r0
                 movi @a0, H_SELF_SPACE
                 a1 = 0
-                a2 := r0
                 a3 = 0
                 movi @a4, IO_BOUNCE_BYTES
                 a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
