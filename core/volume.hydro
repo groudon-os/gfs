@@ -2947,6 +2947,11 @@ bind_object_tree_hooks:
                     local ef_st: i32 = tree.find_lower_bound(&ctx, &volume.root_subvolume.root_tree, &ext_search, &res)
                     if ef_st == format.STATUS_NOT_FOUND then
                         break
+                    elseif ef_st == format.STATUS_OUT_OF_RANGE then
+                        if res.found_key.primary_key ~= child_id or res.found_key.record_kind ~= format.RECORD_EXTENT then
+                            break
+                        end
+                        return ef_st
                     elseif ef_st ~= format.STATUS_OK then
                         return ef_st
                     end
@@ -3496,6 +3501,11 @@ bind_object_tree_hooks:
             local find_st: i32 = tree.find_lower_bound(&ctx, &volume.root_subvolume.root_tree, &search_key, &res)
             if find_st == format.STATUS_NOT_FOUND then
                 break
+            elseif find_st == format.STATUS_OUT_OF_RANGE then
+                if res.found_key.primary_key ~= object_id or res.found_key.record_kind ~= format.RECORD_EXTENT then
+                    break
+                end
+                return find_st
             elseif find_st ~= format.STATUS_OK then
                 return find_st
             end
@@ -3906,6 +3916,11 @@ bind_object_tree_hooks:
             local find_st: i32 = tree.find_lower_bound(&ctx, root_tree, &search_key, &res)
             if find_st == format.STATUS_NOT_FOUND then
                 break
+            elseif find_st == format.STATUS_OUT_OF_RANGE then
+                if res.found_key.primary_key ~= object_id or res.found_key.record_kind ~= format.RECORD_EXTENT then
+                    break
+                end
+                return find_st
             elseif find_st ~= format.STATUS_OK then
                 return find_st
             end
@@ -4624,6 +4639,11 @@ bind_object_tree_hooks:
             local f_st: i32 = tree.find_lower_bound(&ctx, &volume.root_subvolume.root_tree, &search_key, &res)
             if f_st == format.STATUS_NOT_FOUND then
                 break
+            elseif f_st == format.STATUS_OUT_OF_RANGE then
+                if res.found_key.primary_key ~= params.source_object_id or res.found_key.record_kind ~= format.RECORD_EXTENT then
+                    break
+                end
+                return f_st
             elseif f_st ~= format.STATUS_OK then
                 return f_st
             end
