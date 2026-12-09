@@ -1,0 +1,2255 @@
+// user/gfs/core/tree.hydro — GFS v1 Merkle Copy-on-Write B+Tree Engine
+// Compiled by: hydro compile -t portable -I . user/gfs/core/tree.hydro -o user/gfs/core/tree.asm
+// Plain English inside and out. Zero C-isms. Zero arbitrary limits. Dual-arch x86_64 + aarch64.
+
+import "user/gfs/core/format.hydro" as format
+import "user/gfs/core/crypto.asm" as crypto
+import "user/gfs/core/storage_io.asm" as storage_io
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+export struct TreeContext
+    backend:             *storage_io.StorageBackend
+    allocator:           *storage_io.BlockAllocationHooks
+    tree_identifier:     u64
+    generation:          u64
+    block_bytes:         u32
+    metadata_page_bytes: u32
+    blocks_per_page:     u32
+    reserved:            u32
+end
+const assert(sizeof(TreeContext) == 48)
+
+export struct LookupResult
+    found_key:      format.TreeKey
+    value_buffer:   *u8
+    value_capacity: u64
+    value_bytes:    u64
+end
+const assert(sizeof(LookupResult) == 48)
+
+// ============================================================================
+// Internal Dynamic Traversal & Mutation State (Zero Arbitrary Height Limits)
+// ============================================================================
+
+struct PathFrame
+    page_buffer: *u8
+    old_pointer: format.BlockPointer
+    child_index: u32
+    level:       u8
+    found_exact: u8
+    reserved:    u16
+end
+
+struct PathStack
+    frames:   *PathFrame
+    depth:    u64
+    capacity: u64
+end
+
+struct VerifyFrame
+    pointer:         format.BlockPointer
+    lower_bound:     format.TreeKey
+    upper_bound:     format.TreeKey
+    expected_level:  i32
+    has_lower_bound: u8
+    has_upper_bound: u8
+    is_root:         u8
+    reserved:        u8
+end
+
+struct VerifyStack
+    frames:   *VerifyFrame
+    count:    u64
+    capacity: u64
+end
+
+struct BlockAddressList
+    addresses: *u64
+    count:     u64
+    capacity:  u64
+end
+
+struct LeafEditPlan
+    key:         *const format.TreeKey
+    value:       *const u8
+    value_bytes: u64
+    slot_index:  u32
+    replacing:   u8
+    reserved0:   u8
+    reserved1:   u16
+end
+
+struct SplitOutcome
+    pointers:     [3]format.BlockPointer
+    minimum_keys: [3]format.TreeKey
+    child_count:  u32
+    reserved:     u32
+end
+
+struct DeleteStepResult
+    first_index:  u32
+    old_span:     u32
+    new_span:     u32
+    reserved:     u32
+    pointers:     [2]format.BlockPointer
+    minimum_keys: [2]format.TreeKey
+end
+
+const INITIAL_STACK_CAPACITY: u64 = 16
+const PAGE_HEADER_BYTES: u32      = 64
+const LEAF_SLOT_BYTES: u32        = 40
+const INTERNAL_ENTRY_BYTES: u32   = 104
+
+region text
+
+    // ========================================================================
+    // Low-Level Pointer, Key & Geometry Helpers
+    // ========================================================================
+
+    function copy_key(destination: *format.TreeKey, source: *const format.TreeKey)
+        crypto.copy_bytes(destination as *u8, source as *const u8, sizeof(format.TreeKey) as u64)
+    end
+
+    function copy_pointer(destination: *format.BlockPointer, source: *const format.BlockPointer)
+        crypto.copy_bytes(destination as *u8, source as *const u8, sizeof(format.BlockPointer) as u64)
+    end
+
+    function zero_pointer(destination: *format.BlockPointer)
+        crypto.zero_bytes(destination as *u8, sizeof(format.BlockPointer) as u64)
+    end
+
+    function page_header_mut(page: *u8): *format.TreePageHeader
+        return page as *format.TreePageHeader
+    end
+
+    function page_header_const(page: *const u8): *const format.TreePageHeader
+        return page as *const format.TreePageHeader
+    end
+
+    function leaf_slot_mut(page: *u8, index: u32): *format.LeafSlot
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (LEAF_SLOT_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *format.LeafSlot
+    end
+
+    function leaf_slot_const(page: *const u8, index: u32): *const format.LeafSlot
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (LEAF_SLOT_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *const format.LeafSlot
+    end
+
+    function internal_entry_mut(page: *u8, index: u32): *format.InternalEntry
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (INTERNAL_ENTRY_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *format.InternalEntry
+    end
+
+    function internal_entry_const(page: *const u8, index: u32): *const format.InternalEntry
+        local byte_offset: u64 = (PAGE_HEADER_BYTES as u64) + (index as u64) * (INTERNAL_ENTRY_BYTES as u64)
+        return ((page as usize) + (byte_offset as usize)) as *const format.InternalEntry
+    end
+
+    function page_bytes_mut(page: *u8, byte_offset: u64): *u8
+        return ((page as usize) + (byte_offset as usize)) as *u8
+    end
+
+    function page_bytes_const(page: *const u8, byte_offset: u64): *const u8
+        return ((page as usize) + (byte_offset as usize)) as *const u8
+    end
+
+    // Portable unsigned integer division (avoids infix `/` in Hydro v0).
+    function divide_u32(dividend: u32, divisor: u32): u32
+        if divisor == 0 then
+            return 0
+        end
+        local quotient: u32 = 0
+        local remainder: u32 = 0
+        local bit: u32 = 32
+        while bit > 0 do
+            bit -= 1
+            remainder = (remainder << 1) | ((dividend >> bit) & 1)
+            if remainder >= divisor then
+                remainder -= divisor
+                quotient = quotient | (1 << bit)
+            end
+        end
+        return quotient
+    end
+
+    function max_internal_fanout(metadata_page_bytes: u32): u32
+        if metadata_page_bytes <= PAGE_HEADER_BYTES then
+            return 0
+        end
+        return divide_u32(metadata_page_bytes - PAGE_HEADER_BYTES, INTERNAL_ENTRY_BYTES)
+    end
+
+    function validate_context_for_read(context: *const TreeContext): i32
+        if context == nil or context.backend == nil then
+            return format.STATUS_INVALID
+        end
+        if context.block_bytes < 4096 or not format.is_power_of_two_u32(context.block_bytes) then
+            return format.STATUS_INVALID
+        end
+        if context.metadata_page_bytes < context.block_bytes or not format.is_power_of_two_u32(context.metadata_page_bytes) then
+            return format.STATUS_INVALID
+        end
+        if context.blocks_per_page == 0 then
+            return format.STATUS_INVALID
+        end
+        local expected_bytes: u64 = (context.blocks_per_page as u64) * (context.block_bytes as u64)
+        if expected_bytes ~= (context.metadata_page_bytes as u64) then
+            return format.STATUS_INVALID
+        end
+        if max_internal_fanout(context.metadata_page_bytes) < 2 then
+            return format.STATUS_INVALID
+        end
+        return format.STATUS_OK
+    end
+
+    function validate_context_for_write(context: *const TreeContext): i32
+        local status: i32 = validate_context_for_read(context)
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if context.allocator == nil or context.generation == 0 then
+            return format.STATUS_INVALID
+        end
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Dynamic Growable Lists & Stacks (Zero Arbitrary Limits)
+    // ========================================================================
+
+    function block_list_init(list: *BlockAddressList)
+        list.addresses = nil
+        list.count = 0
+        list.capacity = 0
+    end
+
+    function block_list_free(backend: *const storage_io.StorageBackend, list: *BlockAddressList)
+        if list.addresses ~= nil and list.capacity > 0 then
+            storage_io.free_memory(backend, list.addresses as *u8, list.capacity * 8)
+        end
+        list.addresses = nil
+        list.count = 0
+        list.capacity = 0
+    end
+
+    function block_list_push(backend: *const storage_io.StorageBackend, list: *BlockAddressList, block_address: u64): i32
+        if block_address == 0 then
+            return format.STATUS_OK
+        end
+        if list.count == list.capacity then
+            local new_capacity: u64 = INITIAL_STACK_CAPACITY
+            if list.capacity > 0 then
+                new_capacity = list.capacity * 2
+            end
+            local new_bytes: u64 = new_capacity * 8
+            local raw: *u8 = storage_io.allocate_memory(backend, new_bytes)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if list.addresses ~= nil and list.count > 0 then
+                crypto.copy_bytes(raw, list.addresses as *const u8, list.count * 8)
+                storage_io.free_memory(backend, list.addresses as *u8, list.capacity * 8)
+            end
+            list.addresses = raw as *u64
+            list.capacity = new_capacity
+        end
+        list.addresses[list.count] = block_address
+        list.count += 1
+        return format.STATUS_OK
+    end
+
+    function retire_block_list(context: *const TreeContext, list: *const BlockAddressList)
+        local index: u64 = 0
+        while index < list.count do
+            storage_io.retire_extent_blocks(context.allocator, list.addresses[index], context.blocks_per_page as u64)
+            index += 1
+        end
+    end
+
+    function path_stack_init(stack: *PathStack)
+        stack.frames = nil
+        stack.depth = 0
+        stack.capacity = 0
+    end
+
+    function path_stack_free(backend: *const storage_io.StorageBackend, stack: *PathStack, page_bytes: u64)
+        local index: u64 = 0
+        while index < stack.depth do
+            local frame: *PathFrame = &stack.frames[index]
+            if frame.page_buffer ~= nil then
+                storage_io.free_memory(backend, frame.page_buffer, page_bytes)
+                frame.page_buffer = nil
+            end
+            index += 1
+        end
+        if stack.frames ~= nil and stack.capacity > 0 then
+            storage_io.free_memory(backend, stack.frames as *u8, stack.capacity * (sizeof(PathFrame) as u64))
+        end
+        stack.frames = nil
+        stack.depth = 0
+        stack.capacity = 0
+    end
+
+    function path_stack_reserve_frame(backend: *const storage_io.StorageBackend, stack: *PathStack): (*PathFrame, i32)
+        if stack.depth == stack.capacity then
+            local new_capacity: u64 = INITIAL_STACK_CAPACITY
+            if stack.capacity > 0 then
+                new_capacity = stack.capacity * 2
+            end
+            local frame_size: u64 = sizeof(PathFrame) as u64
+            local raw: *u8 = storage_io.allocate_memory(backend, new_capacity * frame_size)
+            if raw == nil then
+                return nil, format.STATUS_NO_MEMORY
+            end
+            if stack.frames ~= nil and stack.depth > 0 then
+                crypto.copy_bytes(raw, stack.frames as *const u8, stack.depth * frame_size)
+                storage_io.free_memory(backend, stack.frames as *u8, stack.capacity * frame_size)
+            end
+            stack.frames = raw as *PathFrame
+            stack.capacity = new_capacity
+        end
+        local slot: *PathFrame = &stack.frames[stack.depth]
+        crypto.zero_bytes(slot as *u8, sizeof(PathFrame) as u64)
+        stack.depth += 1
+        return slot, format.STATUS_OK
+    end
+
+    function verify_stack_init(stack: *VerifyStack)
+        stack.frames = nil
+        stack.count = 0
+        stack.capacity = 0
+    end
+
+    function verify_stack_free(backend: *const storage_io.StorageBackend, stack: *VerifyStack)
+        if stack.frames ~= nil and stack.capacity > 0 then
+            storage_io.free_memory(backend, stack.frames as *u8, stack.capacity * (sizeof(VerifyFrame) as u64))
+        end
+        stack.frames = nil
+        stack.count = 0
+        stack.capacity = 0
+    end
+
+    function verify_stack_push(backend: *const storage_io.StorageBackend, stack: *VerifyStack, frame: *const VerifyFrame): i32
+        if stack.count == stack.capacity then
+            local new_capacity: u64 = INITIAL_STACK_CAPACITY
+            if stack.capacity > 0 then
+                new_capacity = stack.capacity * 2
+            end
+            local frame_size: u64 = sizeof(VerifyFrame) as u64
+            local raw: *u8 = storage_io.allocate_memory(backend, new_capacity * frame_size)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if stack.frames ~= nil and stack.count > 0 then
+                crypto.copy_bytes(raw, stack.frames as *const u8, stack.count * frame_size)
+                storage_io.free_memory(backend, stack.frames as *u8, stack.capacity * frame_size)
+            end
+            stack.frames = raw as *VerifyFrame
+            stack.capacity = new_capacity
+        end
+        local destination: *VerifyFrame = &stack.frames[stack.count]
+        crypto.copy_bytes(destination as *u8, frame as *const u8, sizeof(VerifyFrame) as u64)
+        stack.count += 1
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Verified Page Read & CoW Page Write
+    // ========================================================================
+
+    function read_verified_page(
+        context: *const TreeContext,
+        pointer: *const format.BlockPointer,
+        expected_level: i32,
+        destination: *u8
+    ): i32
+        if pointer.block_address == 0 then
+            return format.STATUS_CORRUPT
+        end
+        if (pointer.flags & format.POINTER_FLAG_ENCRYPTED) ~= 0 then
+            return format.STATUS_UNSUPPORTED
+        end
+        if (pointer.flags & format.POINTER_FLAG_METADATA) == 0 then
+            return format.STATUS_CORRUPT
+        end
+        if pointer.compression_kind ~= format.COMPRESSION_NONE then
+            return format.STATUS_UNSUPPORTED
+        end
+        if pointer.checksum_kind ~= format.CHECKSUM_BLAKE3_256 then
+            return format.STATUS_CORRUPT
+        end
+        local page_bytes: u64 = context.metadata_page_bytes as u64
+        if pointer.logical_bytes ~= page_bytes or pointer.stored_bytes ~= page_bytes then
+            return format.STATUS_CORRUPT
+        end
+        if pointer.key_slot ~= 0 or pointer.reserved ~= 0 then
+            return format.STATUS_CORRUPT
+        end
+
+        local read_status: i32 = storage_io.read_blocks(
+            context.backend,
+            pointer.block_address,
+            context.blocks_per_page as u64,
+            destination
+        )
+        if read_status ~= format.STATUS_OK then
+            return read_status
+        end
+
+        local actual_digest: [32]u8
+        crypto.hash_blake3_256(destination as *const u8, page_bytes, &actual_digest[0])
+        if not crypto.bytes_equal_constant_time(&actual_digest[0], &pointer.digest[0], 32) then
+            return format.STATUS_CORRUPT
+        end
+
+        if not format.check_tree_page_magic(destination as *const u8) then
+            return format.STATUS_CORRUPT
+        end
+
+        local header: *const format.TreePageHeader = page_header_const(destination as *const u8)
+        if header.generation ~= pointer.birth_generation then
+            return format.STATUS_CORRUPT
+        end
+        if header.self_block_address ~= pointer.block_address then
+            return format.STATUS_CORRUPT
+        end
+        if header.tree_identifier ~= context.tree_identifier then
+            return format.STATUS_CORRUPT
+        end
+        if header.key_slot ~= 0 or header.page_flags ~= 0 or header.reserved0 ~= 0 or header.reserved1 ~= 0 then
+            return format.STATUS_CORRUPT
+        end
+        if expected_level >= 0 and (header.level as i32) ~= expected_level then
+            return format.STATUS_CORRUPT
+        end
+
+        if header.level == 0 then
+            local expected_start: u64 = (PAGE_HEADER_BYTES as u64) + (header.entry_count as u64) * (LEAF_SLOT_BYTES as u64)
+            if expected_start > page_bytes then
+                return format.STATUS_CORRUPT
+            end
+            if (header.free_start_offset as u64) ~= expected_start then
+                return format.STATUS_CORRUPT
+            end
+            if header.free_end_offset < header.free_start_offset or (header.free_end_offset as u64) > page_bytes then
+                return format.STATUS_CORRUPT
+            end
+            if header.reclaimable_free_bytes < (header.free_end_offset - header.free_start_offset) then
+                return format.STATUS_CORRUPT
+            end
+            if header.reclaimable_free_bytes > (context.metadata_page_bytes - header.free_start_offset) then
+                return format.STATUS_CORRUPT
+            end
+        else
+            if header.entry_count == 0 then
+                return format.STATUS_CORRUPT
+            end
+            local expected_start: u64 = (PAGE_HEADER_BYTES as u64) + (header.entry_count as u64) * (INTERNAL_ENTRY_BYTES as u64)
+            if expected_start > page_bytes then
+                return format.STATUS_CORRUPT
+            end
+            if (header.free_start_offset as u64) ~= expected_start then
+                return format.STATUS_CORRUPT
+            end
+            if header.free_end_offset ~= context.metadata_page_bytes then
+                return format.STATUS_CORRUPT
+            end
+            if header.reclaimable_free_bytes ~= (context.metadata_page_bytes - header.free_start_offset) then
+                return format.STATUS_CORRUPT
+            end
+        end
+
+        return format.STATUS_OK
+    end
+
+    function write_cow_page(
+        context: *const TreeContext,
+        page_buffer: *u8,
+        allocated_list: *BlockAddressList,
+        out_pointer: *format.BlockPointer
+    ): i32
+        local new_address: u64 = 0
+        local alloc_status: i32 = storage_io.allocate_extent_blocks(
+            context.allocator,
+            context.blocks_per_page as u64,
+            &new_address
+        )
+        if alloc_status ~= format.STATUS_OK then
+            return alloc_status
+        end
+        if new_address == 0 then
+            return format.STATUS_IO_ERROR
+        end
+
+        local track_status: i32 = block_list_push(context.backend, allocated_list, new_address)
+        if track_status ~= format.STATUS_OK then
+            storage_io.retire_extent_blocks(context.allocator, new_address, context.blocks_per_page as u64)
+            return track_status
+        end
+
+        format.write_tree_page_magic(page_buffer)
+        local header: *format.TreePageHeader = page_header_mut(page_buffer)
+        header.generation = context.generation
+        header.self_block_address = new_address
+        header.tree_identifier = context.tree_identifier
+        header.key_slot = 0
+        header.page_flags = 0
+        header.reserved0 = 0
+        header.reserved1 = 0
+
+        local page_bytes: u64 = context.metadata_page_bytes as u64
+        zero_pointer(out_pointer)
+        out_pointer.block_address = new_address
+        out_pointer.birth_generation = context.generation
+        out_pointer.logical_bytes = page_bytes
+        out_pointer.stored_bytes = page_bytes
+        out_pointer.key_slot = 0
+        out_pointer.flags = format.POINTER_FLAG_METADATA
+        out_pointer.checksum_kind = format.CHECKSUM_BLAKE3_256
+        out_pointer.compression_kind = format.COMPRESSION_NONE
+        out_pointer.reserved = 0
+        crypto.hash_blake3_256(page_buffer as *const u8, page_bytes, &out_pointer.digest[0])
+
+        local write_status: i32 = storage_io.write_blocks(
+            context.backend,
+            new_address,
+            context.blocks_per_page as u64,
+            page_buffer as *const u8,
+            storage_io.WRITE_FLAG_NONE
+        )
+        if write_status ~= format.STATUS_OK then
+            return write_status
+        end
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Binary Search Helpers
+    // ========================================================================
+
+    // Returns (slot_index, exact_match).
+    // If exact_match is false, slot_index is the first slot with key > search_key (or entry_count).
+    function search_leaf_slots(page: *const u8, key: *const format.TreeKey): (u32, bool)
+        local header: *const format.TreePageHeader = page_header_const(page)
+        local low: u32 = 0
+        local high: u32 = header.entry_count
+        while low < high do
+            local mid: u32 = low + ((high - low) >> 1)
+            local slot: *const format.LeafSlot = leaf_slot_const(page, mid)
+            local cmp: i32 = format.compare_keys(&slot.key, key)
+            if cmp < 0 then
+                low = mid + 1
+            elseif cmp > 0 then
+                high = mid
+            else
+                return mid, true
+            end
+        end
+        return low, false
+    end
+
+    // Returns rightmost index where entry[index].minimum_key <= key, or -1 if key < entry[0].minimum_key.
+    function search_internal_entries(page: *const u8, key: *const format.TreeKey): i32
+        local header: *const format.TreePageHeader = page_header_const(page)
+        if header.entry_count == 0 then
+            return -1
+        end
+        local low: u32 = 0
+        local high: u32 = header.entry_count
+        local chosen: i32 = -1
+        while low < high do
+            local mid: u32 = low + ((high - low) >> 1)
+            local entry: *const format.InternalEntry = internal_entry_const(page, mid)
+            if format.compare_keys(&entry.minimum_key, key) <= 0 then
+                chosen = mid as i32
+                low = mid + 1
+            else
+                high = mid
+            end
+        end
+        return chosen
+    end
+
+    // ========================================================================
+    // Leaf Page Accounting, Compaction, Splitting & Merging Helpers
+    // ========================================================================
+
+    function record_byte_cost(value_bytes: u64): u32
+        return LEAF_SLOT_BYTES + (format.align_up_8(value_bytes) as u32)
+    end
+
+    function compute_leaf_live_bytes(page: *const u8): u32
+        local header: *const format.TreePageHeader = page_header_const(page)
+        local live: u32 = 0
+        local index: u32 = 0
+        while index < header.entry_count do
+            local slot: *const format.LeafSlot = leaf_slot_const(page, index)
+            live += record_byte_cost(slot.value_bytes as u64)
+            index += 1
+        end
+        return live
+    end
+
+    function init_empty_leaf_page(page: *u8, metadata_page_bytes: u32)
+        crypto.zero_bytes(page, metadata_page_bytes as u64)
+        local header: *format.TreePageHeader = page_header_mut(page)
+        header.entry_count = 0
+        header.free_start_offset = PAGE_HEADER_BYTES
+        header.free_end_offset = metadata_page_bytes
+        header.reclaimable_free_bytes = metadata_page_bytes - PAGE_HEADER_BYTES
+        header.level = 0
+    end
+
+    function init_empty_internal_page(page: *u8, level: u8, metadata_page_bytes: u32)
+        crypto.zero_bytes(page, metadata_page_bytes as u64)
+        local header: *format.TreePageHeader = page_header_mut(page)
+        header.entry_count = 0
+        header.free_start_offset = PAGE_HEADER_BYTES
+        header.free_end_offset = metadata_page_bytes
+        header.reclaimable_free_bytes = metadata_page_bytes - PAGE_HEADER_BYTES
+        header.level = level
+    end
+
+    function append_leaf_record(page: *u8, key: *const format.TreeKey, value: *const u8, value_bytes: u32)
+        local header: *format.TreePageHeader = page_header_mut(page)
+        local slot_index: u32 = header.entry_count
+        local value_offset: u32 = header.free_end_offset
+        if value_bytes > 0 then
+            local aligned_bytes: u32 = format.align_up_8(value_bytes as u64) as u32
+            value_offset = header.free_end_offset - aligned_bytes
+            crypto.copy_bytes(page_bytes_mut(page, value_offset as u64), value, value_bytes as u64)
+            header.free_end_offset = value_offset
+        end
+        local slot: *format.LeafSlot = leaf_slot_mut(page, slot_index)
+        copy_key(&slot.key, key)
+        slot.value_offset = value_offset
+        slot.value_bytes = value_bytes
+        slot.value_flags = 0
+        slot.reserved = 0
+        header.entry_count = slot_index + 1
+        header.free_start_offset += LEAF_SLOT_BYTES
+        header.reclaimable_free_bytes = header.free_end_offset - header.free_start_offset
+    end
+
+    function virtual_upsert_record_cost(old_leaf: *const u8, plan: *const LeafEditPlan, virtual_index: u32): u32
+        if virtual_index == plan.slot_index then
+            return record_byte_cost(plan.value_bytes)
+        end
+        local old_index: u32 = virtual_index
+        if plan.replacing == 0 and virtual_index > plan.slot_index then
+            old_index = virtual_index - 1
+        end
+        local slot: *const format.LeafSlot = leaf_slot_const(old_leaf, old_index)
+        return record_byte_cost(slot.value_bytes as u64)
+    end
+
+    function build_leaf_from_upsert_range(
+        old_leaf: *const u8,
+        plan: *const LeafEditPlan,
+        start_index: u32,
+        end_index: u32,
+        destination: *u8,
+        metadata_page_bytes: u32
+    )
+        init_empty_leaf_page(destination, metadata_page_bytes)
+        local index: u32 = start_index
+        while index < end_index do
+            if index == plan.slot_index then
+                append_leaf_record(destination, plan.key, plan.value, plan.value_bytes as u32)
+            else
+                local old_index: u32 = index
+                if plan.replacing == 0 and index > plan.slot_index then
+                    old_index = index - 1
+                end
+                local slot: *const format.LeafSlot = leaf_slot_const(old_leaf, old_index)
+                local val_ptr: *const u8 = page_bytes_const(old_leaf, slot.value_offset as u64)
+                append_leaf_record(destination, &slot.key, val_ptr, slot.value_bytes)
+            end
+            index += 1
+        end
+    end
+
+    function build_leaf_from_pair_range(
+        left_leaf: *const u8,
+        right_leaf: *const u8,
+        start_index: u32,
+        end_index: u32,
+        destination: *u8,
+        metadata_page_bytes: u32
+    )
+        init_empty_leaf_page(destination, metadata_page_bytes)
+        local left_header: *const format.TreePageHeader = page_header_const(left_leaf)
+        local left_count: u32 = left_header.entry_count
+        local index: u32 = start_index
+        while index < end_index do
+            if index < left_count then
+                local slot: *const format.LeafSlot = leaf_slot_const(left_leaf, index)
+                local val_ptr: *const u8 = page_bytes_const(left_leaf, slot.value_offset as u64)
+                append_leaf_record(destination, &slot.key, val_ptr, slot.value_bytes)
+            else
+                local slot: *const format.LeafSlot = leaf_slot_const(right_leaf, index - left_count)
+                local val_ptr: *const u8 = page_bytes_const(right_leaf, slot.value_offset as u64)
+                append_leaf_record(destination, &slot.key, val_ptr, slot.value_bytes)
+            end
+            index += 1
+        end
+    end
+
+    function compact_leaf_in_place(
+        backend: *const storage_io.StorageBackend,
+        leaf: *u8,
+        metadata_page_bytes: u32
+    ): i32
+        local scratch: *u8 = storage_io.allocate_memory(backend, metadata_page_bytes as u64)
+        if scratch == nil then
+            return format.STATUS_NO_MEMORY
+        end
+        init_empty_leaf_page(scratch, metadata_page_bytes)
+        local header: *const format.TreePageHeader = page_header_const(leaf as *const u8)
+        local index: u32 = 0
+        while index < header.entry_count do
+            local slot: *const format.LeafSlot = leaf_slot_const(leaf as *const u8, index)
+            local val_ptr: *const u8 = page_bytes_const(leaf as *const u8, slot.value_offset as u64)
+            append_leaf_record(scratch, &slot.key, val_ptr, slot.value_bytes)
+            index += 1
+        end
+        crypto.copy_bytes(leaf, scratch as *const u8, metadata_page_bytes as u64)
+        storage_io.free_memory(backend, scratch, metadata_page_bytes as u64)
+        return format.STATUS_OK
+    end
+
+    function append_internal_entry(page: *u8, minimum_key: *const format.TreeKey, child: *const format.BlockPointer)
+        local header: *format.TreePageHeader = page_header_mut(page)
+        local entry: *format.InternalEntry = internal_entry_mut(page, header.entry_count)
+        copy_key(&entry.minimum_key, minimum_key)
+        copy_pointer(&entry.child, child)
+        header.entry_count += 1
+        header.free_start_offset += INTERNAL_ENTRY_BYTES
+        header.reclaimable_free_bytes = header.free_end_offset - header.free_start_offset
+    end
+
+    // ========================================================================
+    // Exported Operation 1: find_exact
+    // ========================================================================
+
+    export function find_exact(
+        context: *TreeContext,
+        root: *const format.BlockPointer,
+        key: *const format.TreeKey,
+        out_buffer: *u8,
+        buffer_capacity: u64,
+        out_bytes: *u64
+    ): i32
+        local status: i32 = validate_context_for_read(context)
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if root == nil or key == nil then
+            return format.STATUS_INVALID
+        end
+        if root.block_address == 0 then
+            return format.STATUS_NOT_FOUND
+        end
+
+        local page_bytes: u64 = context.metadata_page_bytes as u64
+        local page_buffer: *u8 = storage_io.allocate_memory(context.backend, page_bytes)
+        if page_buffer == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local current_pointer: format.BlockPointer
+        copy_pointer(&current_pointer, root)
+        local expected_level: i32 = -1
+        local final_status: i32 = format.STATUS_NOT_FOUND
+
+        while true do
+            local read_status: i32 = read_verified_page(context, &current_pointer, expected_level, page_buffer)
+            if read_status ~= format.STATUS_OK then
+                final_status = read_status
+                break
+            end
+
+            local header: *const format.TreePageHeader = page_header_const(page_buffer as *const u8)
+            if header.level == 0 then
+                local slot_index, matched = search_leaf_slots(page_buffer as *const u8, key)
+                if not matched then
+                    final_status = format.STATUS_NOT_FOUND
+                    break
+                end
+                local slot: *const format.LeafSlot = leaf_slot_const(page_buffer as *const u8, slot_index)
+                if (slot.value_offset & 7) ~= 0 then
+                    final_status = format.STATUS_CORRUPT
+                    break
+                end
+                local val_end: u64 = (slot.value_offset as u64) + (slot.value_bytes as u64)
+                if slot.value_offset < header.free_end_offset or val_end > page_bytes then
+                    final_status = format.STATUS_CORRUPT
+                    break
+                end
+                if out_bytes ~= nil then
+                    out_bytes.* = slot.value_bytes as u64
+                end
+                if slot.value_bytes > 0 then
+                    if out_buffer == nil or (slot.value_bytes as u64) > buffer_capacity then
+                        final_status = format.STATUS_OUT_OF_RANGE
+                        break
+                    end
+                    crypto.copy_bytes(out_buffer, page_bytes_const(page_buffer as *const u8, slot.value_offset as u64), slot.value_bytes as u64)
+                end
+                final_status = format.STATUS_OK
+                break
+            else
+                local chosen: i32 = search_internal_entries(page_buffer as *const u8, key)
+                if chosen < 0 then
+                    final_status = format.STATUS_NOT_FOUND
+                    break
+                end
+                local entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, chosen as u32)
+                copy_pointer(&current_pointer, &entry.child)
+                expected_level = (header.level as i32) - 1
+            end
+        end
+
+        storage_io.free_memory(context.backend, page_buffer, page_bytes)
+        return final_status
+    end
+
+    // ========================================================================
+    // Exported Operation 2: find_lower_bound
+    // ========================================================================
+
+    export function find_lower_bound(
+        context: *TreeContext,
+        root: *const format.BlockPointer,
+        search_key: *const format.TreeKey,
+        result: *LookupResult
+    ): i32
+        local status: i32 = validate_context_for_read(context)
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if root == nil or search_key == nil or result == nil then
+            return format.STATUS_INVALID
+        end
+        if root.block_address == 0 then
+            return format.STATUS_NOT_FOUND
+        end
+
+        local page_bytes: u64 = context.metadata_page_bytes as u64
+        local page_buffer: *u8 = storage_io.allocate_memory(context.backend, page_bytes)
+        if page_buffer == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local current_pointer: format.BlockPointer
+        copy_pointer(&current_pointer, root)
+        local expected_level: i32 = -1
+
+        // Deepest right-sibling subtree pointer for when all keys in the landed leaf are < search_key
+        local has_right_fallback: bool = false
+        local fallback_pointer: format.BlockPointer
+        zero_pointer(&fallback_pointer)
+        local fallback_level: i32 = -1
+
+        local final_status: i32 = format.STATUS_NOT_FOUND
+
+        while true do
+            local read_status: i32 = read_verified_page(context, &current_pointer, expected_level, page_buffer)
+            if read_status ~= format.STATUS_OK then
+                final_status = read_status
+                break
+            end
+
+            local header: *const format.TreePageHeader = page_header_const(page_buffer as *const u8)
+            if header.level == 0 then
+                local slot_index, _ = search_leaf_slots(page_buffer as *const u8, search_key)
+                if slot_index < header.entry_count then
+                    local slot: *const format.LeafSlot = leaf_slot_const(page_buffer as *const u8, slot_index)
+                    if (slot.value_offset & 7) ~= 0 then
+                        final_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    local val_end: u64 = (slot.value_offset as u64) + (slot.value_bytes as u64)
+                    if slot.value_offset < header.free_end_offset or val_end > page_bytes then
+                        final_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    copy_key(&result.found_key, &slot.key)
+                    result.value_bytes = slot.value_bytes as u64
+                    if slot.value_bytes > 0 then
+                        if result.value_buffer == nil or (slot.value_bytes as u64) > result.value_capacity then
+                            final_status = format.STATUS_OUT_OF_RANGE
+                            break
+                        end
+                        crypto.copy_bytes(result.value_buffer, page_bytes_const(page_buffer as *const u8, slot.value_offset as u64), slot.value_bytes as u64)
+                    end
+                    final_status = format.STATUS_OK
+                    break
+                end
+
+                // All keys in this leaf were < search_key; descend leftmost in right fallback subtree if present.
+                if not has_right_fallback then
+                    final_status = format.STATUS_NOT_FOUND
+                    break
+                end
+                copy_pointer(&current_pointer, &fallback_pointer)
+                expected_level = fallback_level
+                has_right_fallback = false
+                while true do
+                    local fb_status: i32 = read_verified_page(context, &current_pointer, expected_level, page_buffer)
+                    if fb_status ~= format.STATUS_OK then
+                        final_status = fb_status
+                        break
+                    end
+                    local fb_header: *const format.TreePageHeader = page_header_const(page_buffer as *const u8)
+                    if fb_header.level == 0 then
+                        if fb_header.entry_count == 0 then
+                            final_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        local slot: *const format.LeafSlot = leaf_slot_const(page_buffer as *const u8, 0)
+                        if (slot.value_offset & 7) ~= 0 then
+                            final_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        local val_end: u64 = (slot.value_offset as u64) + (slot.value_bytes as u64)
+                        if slot.value_offset < fb_header.free_end_offset or val_end > page_bytes then
+                            final_status = format.STATUS_CORRUPT
+                            break
+                        end
+                        copy_key(&result.found_key, &slot.key)
+                        result.value_bytes = slot.value_bytes as u64
+                        if slot.value_bytes > 0 then
+                            if result.value_buffer == nil or (slot.value_bytes as u64) > result.value_capacity then
+                                final_status = format.STATUS_OUT_OF_RANGE
+                                break
+                            end
+                            crypto.copy_bytes(result.value_buffer, page_bytes_const(page_buffer as *const u8, slot.value_offset as u64), slot.value_bytes as u64)
+                        end
+                        final_status = format.STATUS_OK
+                        break
+                    else
+                        local entry0: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, 0)
+                        copy_pointer(&current_pointer, &entry0.child)
+                        expected_level = (fb_header.level as i32) - 1
+                    end
+                end
+                break
+            else
+                local chosen_signed: i32 = search_internal_entries(page_buffer as *const u8, search_key)
+                local chosen: u32 = 0
+                if chosen_signed > 0 then
+                    chosen = chosen_signed as u32
+                end
+                if chosen + 1 < header.entry_count then
+                    local right_entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, chosen + 1)
+                    copy_pointer(&fallback_pointer, &right_entry.child)
+                    fallback_level = (header.level as i32) - 1
+                    has_right_fallback = true
+                end
+                local entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, chosen)
+                copy_pointer(&current_pointer, &entry.child)
+                expected_level = (header.level as i32) - 1
+            end
+        end
+
+        storage_io.free_memory(context.backend, page_buffer, page_bytes)
+        return final_status
+    end
+
+    // ========================================================================
+    // Internal Descent Helper for Mutations (put_record / delete_record)
+    // ========================================================================
+
+    function descend_to_leaf(
+        context: *const TreeContext,
+        root: *const format.BlockPointer,
+        key: *const format.TreeKey,
+        clamp_below_min: bool,
+        path: *PathStack
+    ): i32
+        local page_bytes: u64 = context.metadata_page_bytes as u64
+        local current_pointer: format.BlockPointer
+        copy_pointer(&current_pointer, root)
+        local expected_level: i32 = -1
+
+        while true do
+            local page_buffer: *u8 = storage_io.allocate_memory(context.backend, page_bytes)
+            if page_buffer == nil then
+                return format.STATUS_NO_MEMORY
+            end
+
+            local read_status: i32 = read_verified_page(context, &current_pointer, expected_level, page_buffer)
+            if read_status ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, page_buffer, page_bytes)
+                return read_status
+            end
+
+            local frame, push_status = path_stack_reserve_frame(context.backend, path)
+            if push_status ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, page_buffer, page_bytes)
+                return push_status
+            end
+            frame.page_buffer = page_buffer
+            copy_pointer(&frame.old_pointer, &current_pointer)
+
+            local header: *const format.TreePageHeader = page_header_const(page_buffer as *const u8)
+            frame.level = header.level
+
+            if header.level == 0 then
+                local slot_index, matched = search_leaf_slots(page_buffer as *const u8, key)
+                frame.child_index = slot_index
+                if matched then
+                    frame.found_exact = 1
+                else
+                    frame.found_exact = 0
+                end
+                return format.STATUS_OK
+            else
+                local chosen_signed: i32 = search_internal_entries(page_buffer as *const u8, key)
+                if chosen_signed < 0 then
+                    if not clamp_below_min then
+                        return format.STATUS_NOT_FOUND
+                    end
+                    chosen_signed = 0
+                end
+                frame.child_index = chosen_signed as u32
+                local entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, frame.child_index)
+                copy_pointer(&current_pointer, &entry.child)
+                expected_level = (header.level as i32) - 1
+            end
+        end
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Leaf Upsert & Split Helper
+    // ========================================================================
+
+    function apply_leaf_upsert_and_write(
+        context: *const TreeContext,
+        leaf_page: *u8,
+        plan: *const LeafEditPlan,
+        allocated_list: *BlockAddressList,
+        outcome: *SplitOutcome
+    ): i32
+        local page_bytes: u32 = context.metadata_page_bytes
+        local usable_bytes: u32 = page_bytes - PAGE_HEADER_BYTES
+        local header: *format.TreePageHeader = page_header_mut(leaf_page)
+
+        local current_live: u32 = compute_leaf_live_bytes(leaf_page as *const u8)
+        local old_cost: u32 = 0
+        if plan.replacing ~= 0 then
+            local old_slot: *const format.LeafSlot = leaf_slot_const(leaf_page as *const u8, plan.slot_index)
+            old_cost = record_byte_cost(old_slot.value_bytes as u64)
+        end
+        local new_cost: u32 = record_byte_cost(plan.value_bytes)
+        local needed_live: u32 = current_live - old_cost + new_cost
+
+        // Case 1: Fits in a single leaf page (in-place fast path or compaction).
+        if needed_live <= usable_bytes then
+            local new_aligned: u32 = format.align_up_8(plan.value_bytes) as u32
+            local placed_in_place: bool = false
+
+            if plan.replacing ~= 0 then
+                local slot: *format.LeafSlot = leaf_slot_mut(leaf_page, plan.slot_index)
+                local old_aligned: u32 = format.align_up_8(slot.value_bytes as u64) as u32
+                if new_aligned <= old_aligned then
+                    if plan.value_bytes > 0 then
+                        crypto.copy_bytes(page_bytes_mut(leaf_page, slot.value_offset as u64), plan.value, plan.value_bytes)
+                        if old_aligned > (plan.value_bytes as u32) then
+                            crypto.zero_bytes(
+                                page_bytes_mut(leaf_page, (slot.value_offset as u64) + plan.value_bytes),
+                                (old_aligned as u64) - plan.value_bytes
+                            )
+                        end
+                    else
+                        slot.value_offset = header.free_end_offset
+                    end
+                    slot.value_bytes = plan.value_bytes as u32
+                    slot.value_flags = 0
+                    slot.reserved = 0
+                    header.reclaimable_free_bytes = usable_bytes - needed_live
+                    placed_in_place = true
+                end
+            end
+
+            if not placed_in_place then
+                local extra_slot: u32 = 0
+                if plan.replacing == 0 then
+                    extra_slot = LEAF_SLOT_BYTES
+                end
+                local contiguous_free: u32 = header.free_end_offset - header.free_start_offset
+                if contiguous_free >= extra_slot + new_aligned then
+                    if plan.replacing == 0 then
+                        // Shift slots [slot_index .. entry_count) right by 1
+                        local move_idx: u32 = header.entry_count
+                        while move_idx > plan.slot_index do
+                            local src_slot: *const format.LeafSlot = leaf_slot_const(leaf_page as *const u8, move_idx - 1)
+                            local dst_slot: *format.LeafSlot = leaf_slot_mut(leaf_page, move_idx)
+                            crypto.copy_bytes(dst_slot as *u8, src_slot as *const u8, LEAF_SLOT_BYTES as u64)
+                            move_idx -= 1
+                        end
+                        header.entry_count += 1
+                        header.free_start_offset += LEAF_SLOT_BYTES
+                    end
+                    local value_offset: u32 = header.free_end_offset
+                    if plan.value_bytes > 0 then
+                        value_offset = header.free_end_offset - new_aligned
+                        crypto.copy_bytes(page_bytes_mut(leaf_page, value_offset as u64), plan.value, plan.value_bytes)
+                        if new_aligned > (plan.value_bytes as u32) then
+                            crypto.zero_bytes(
+                                page_bytes_mut(leaf_page, (value_offset as u64) + plan.value_bytes),
+                                (new_aligned as u64) - plan.value_bytes
+                            )
+                        end
+                        header.free_end_offset = value_offset
+                    end
+                    local slot: *format.LeafSlot = leaf_slot_mut(leaf_page, plan.slot_index)
+                    copy_key(&slot.key, plan.key)
+                    slot.value_offset = value_offset
+                    slot.value_bytes = plan.value_bytes as u32
+                    slot.value_flags = 0
+                    slot.reserved = 0
+                    header.reclaimable_free_bytes = usable_bytes - needed_live
+                    placed_in_place = true
+                end
+            end
+
+            if not placed_in_place then
+                // Fragmented or growing replacement: compact cleanly into a fresh buffer.
+                local scratch: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+                if scratch == nil then
+                    return format.STATUS_NO_MEMORY
+                end
+                local total_count: u32 = header.entry_count
+                if plan.replacing == 0 then
+                    total_count += 1
+                end
+                build_leaf_from_upsert_range(leaf_page as *const u8, plan, 0, total_count, scratch, page_bytes)
+                crypto.copy_bytes(leaf_page, scratch as *const u8, page_bytes as u64)
+                storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+            end
+
+            local write_status: i32 = write_cow_page(context, leaf_page, allocated_list, &outcome.pointers[0])
+            if write_status ~= format.STATUS_OK then
+                return write_status
+            end
+            local first_slot: *const format.LeafSlot = leaf_slot_const(leaf_page as *const u8, 0)
+            copy_key(&outcome.minimum_keys[0], &first_slot.key)
+            outcome.child_count = 1
+            return format.STATUS_OK
+        end
+
+        // Case 2: Leaf overflows -> balanced 2-way split (or guaranteed 3-way split for large middle record).
+        local total_count: u32 = header.entry_count
+        if plan.replacing == 0 then
+            total_count += 1
+        end
+        local target_half: u32 = needed_live >> 1
+        local best_split: u32 = 0
+        local best_diff: u32 = 0xFFFF_FFFF
+        local prefix_bytes: u32 = 0
+
+        local idx: u32 = 0
+        while idx + 1 < total_count do
+            prefix_bytes += virtual_upsert_record_cost(leaf_page as *const u8, plan, idx)
+            local suffix_bytes: u32 = needed_live - prefix_bytes
+            if prefix_bytes <= usable_bytes and suffix_bytes <= usable_bytes then
+                local diff: u32 = 0
+                if prefix_bytes >= target_half then
+                    diff = prefix_bytes - target_half
+                else
+                    diff = target_half - prefix_bytes
+                end
+                if diff < best_diff then
+                    best_diff = diff
+                    best_split = idx + 1
+                end
+            end
+            idx += 1
+        end
+
+        local scratch: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+        if scratch == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        if best_split > 0 then
+            // Standard 2-way leaf split: [0 .. best_split) and [best_split .. total_count)
+            build_leaf_from_upsert_range(leaf_page as *const u8, plan, 0, best_split, scratch, page_bytes)
+            local status0: i32 = write_cow_page(context, scratch, allocated_list, &outcome.pointers[0])
+            if status0 ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+                return status0
+            end
+            local s0: *const format.LeafSlot = leaf_slot_const(scratch as *const u8, 0)
+            copy_key(&outcome.minimum_keys[0], &s0.key)
+
+            build_leaf_from_upsert_range(leaf_page as *const u8, plan, best_split, total_count, scratch, page_bytes)
+            local status1: i32 = write_cow_page(context, scratch, allocated_list, &outcome.pointers[1])
+            if status1 ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+                return status1
+            end
+            local s1: *const format.LeafSlot = leaf_slot_const(scratch as *const u8, 0)
+            copy_key(&outcome.minimum_keys[1], &s1.key)
+
+            storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+            outcome.child_count = 2
+            return format.STATUS_OK
+        end
+
+        // Rare 3-way leaf split: greedily partition [0 .. total_count) into <= 3 valid pages.
+        local cursor: u32 = 0
+        local part_index: u32 = 0
+        while cursor < total_count and part_index < 3 do
+            local part_bytes: u32 = 0
+            local part_end: u32 = cursor
+            while part_end < total_count do
+                local cost: u32 = virtual_upsert_record_cost(leaf_page as *const u8, plan, part_end)
+                if part_end > cursor and part_bytes + cost > usable_bytes then
+                    break
+                end
+                part_bytes += cost
+                part_end += 1
+            end
+            build_leaf_from_upsert_range(leaf_page as *const u8, plan, cursor, part_end, scratch, page_bytes)
+            local part_status: i32 = write_cow_page(context, scratch, allocated_list, &outcome.pointers[part_index])
+            if part_status ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+                return part_status
+            end
+            local ps: *const format.LeafSlot = leaf_slot_const(scratch as *const u8, 0)
+            copy_key(&outcome.minimum_keys[part_index], &ps.key)
+            cursor = part_end
+            part_index += 1
+        end
+
+        storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+        if cursor ~= total_count then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        outcome.child_count = part_index
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Internal Node Update & Split Helper (for put_record ascent)
+    // ========================================================================
+
+    function apply_internal_upsert_and_write(
+        context: *const TreeContext,
+        internal_page: *u8,
+        child_index: u32,
+        child_outcome: *const SplitOutcome,
+        allocated_list: *BlockAddressList,
+        parent_outcome: *SplitOutcome
+    ): i32
+        local page_bytes: u32 = context.metadata_page_bytes
+        local header: *format.TreePageHeader = page_header_mut(internal_page)
+        local level: u8 = header.level
+        local fanout: u32 = max_internal_fanout(page_bytes)
+        local extra: u32 = child_outcome.child_count - 1
+        local total_entries: u32 = header.entry_count + extra
+
+        if total_entries <= fanout then
+            if extra > 0 then
+                // Shift entries [child_index + 1 .. entry_count) right by extra
+                local move_idx: u32 = header.entry_count
+                while move_idx > child_index + 1 do
+                    local src: *const format.InternalEntry = internal_entry_const(internal_page as *const u8, move_idx - 1)
+                    local dst: *format.InternalEntry = internal_entry_mut(internal_page, move_idx - 1 + extra)
+                    crypto.copy_bytes(dst as *u8, src as *const u8, INTERNAL_ENTRY_BYTES as u64)
+                    move_idx -= 1
+                end
+            end
+            local k: u32 = 0
+            while k < child_outcome.child_count do
+                local dst: *format.InternalEntry = internal_entry_mut(internal_page, child_index + k)
+                copy_key(&dst.minimum_key, &child_outcome.minimum_keys[k])
+                copy_pointer(&dst.child, &child_outcome.pointers[k])
+                k += 1
+            end
+            header.entry_count = total_entries
+            header.free_start_offset = PAGE_HEADER_BYTES + total_entries * INTERNAL_ENTRY_BYTES
+            header.free_end_offset = page_bytes
+            header.reclaimable_free_bytes = page_bytes - header.free_start_offset
+
+            local write_status: i32 = write_cow_page(context, internal_page, allocated_list, &parent_outcome.pointers[0])
+            if write_status ~= format.STATUS_OK then
+                return write_status
+            end
+            local first: *const format.InternalEntry = internal_entry_const(internal_page as *const u8, 0)
+            copy_key(&parent_outcome.minimum_keys[0], &first.minimum_key)
+            parent_outcome.child_count = 1
+            return format.STATUS_OK
+        end
+
+        // Internal node split into two balanced pages: [0 .. split_idx) and [split_idx .. total_entries)
+        local split_idx: u32 = total_entries >> 1
+        local scratch: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+        if scratch == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local half: u32 = 0
+        while half < 2 do
+            local range_start: u32 = 0
+            local range_end: u32 = split_idx
+            if half == 1 then
+                range_start = split_idx
+                range_end = total_entries
+            end
+            init_empty_internal_page(scratch, level, page_bytes)
+            local v: u32 = range_start
+            while v < range_end do
+                if v < child_index then
+                    local src: *const format.InternalEntry = internal_entry_const(internal_page as *const u8, v)
+                    append_internal_entry(scratch, &src.minimum_key, &src.child)
+                elseif v < child_index + child_outcome.child_count then
+                    local rel: u32 = v - child_index
+                    append_internal_entry(scratch, &child_outcome.minimum_keys[rel], &child_outcome.pointers[rel])
+                else
+                    local src: *const format.InternalEntry = internal_entry_const(internal_page as *const u8, v - extra)
+                    append_internal_entry(scratch, &src.minimum_key, &src.child)
+                end
+                v += 1
+            end
+            local write_status: i32 = write_cow_page(context, scratch, allocated_list, &parent_outcome.pointers[half])
+            if write_status ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+                return write_status
+            end
+            local first: *const format.InternalEntry = internal_entry_const(scratch as *const u8, 0)
+            copy_key(&parent_outcome.minimum_keys[half], &first.minimum_key)
+            half += 1
+        end
+
+        storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+        parent_outcome.child_count = 2
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 3: put_record
+    // ========================================================================
+
+    export function put_record(
+        context: *TreeContext,
+        root: *format.BlockPointer,
+        key: *const format.TreeKey,
+        value: *const u8,
+        value_bytes: u64
+    ): i32
+        local status: i32 = validate_context_for_write(context)
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if root == nil or key == nil then
+            return format.STATUS_INVALID
+        end
+        if key.flags ~= 0 or key.reserved ~= 0 then
+            return format.STATUS_INVALID
+        end
+        if value_bytes > 0 and value == nil then
+            return format.STATUS_INVALID
+        end
+
+        local page_bytes: u32 = context.metadata_page_bytes
+        local usable_bytes: u64 = (page_bytes - PAGE_HEADER_BYTES) as u64
+        local aligned_val: u64 = format.align_up_8(value_bytes)
+        if (LEAF_SLOT_BYTES as u64) + aligned_val > usable_bytes then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local allocated_list: BlockAddressList
+        block_list_init(&allocated_list)
+        local retire_list: BlockAddressList
+        block_list_init(&retire_list)
+
+        // Empty tree fast path: create a 1-entry level-0 root leaf.
+        if root.block_address == 0 then
+            local leaf_buf: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+            if leaf_buf == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            init_empty_leaf_page(leaf_buf, page_bytes)
+            append_leaf_record(leaf_buf, key, value, value_bytes as u32)
+            local new_root: format.BlockPointer
+            local write_status: i32 = write_cow_page(context, leaf_buf, &allocated_list, &new_root)
+            storage_io.free_memory(context.backend, leaf_buf, page_bytes as u64)
+            if write_status ~= format.STATUS_OK then
+                retire_block_list(context, &allocated_list)
+                block_list_free(context.backend, &allocated_list)
+                return write_status
+            end
+            copy_pointer(root, &new_root)
+            block_list_free(context.backend, &allocated_list)
+            return format.STATUS_OK
+        end
+
+        local path: PathStack
+        path_stack_init(&path)
+
+        local descend_status: i32 = descend_to_leaf(context, root as *const format.BlockPointer, key, true, &path)
+        if descend_status ~= format.STATUS_OK then
+            path_stack_free(context.backend, &path, page_bytes as u64)
+            return descend_status
+        end
+
+        // Record every old page on the path for retirement upon successful commit.
+        local p_idx: u64 = 0
+        while p_idx < path.depth do
+            local track_old: i32 = block_list_push(context.backend, &retire_list, path.frames[p_idx].old_pointer.block_address)
+            if track_old ~= format.STATUS_OK then
+                path_stack_free(context.backend, &path, page_bytes as u64)
+                block_list_free(context.backend, &retire_list)
+                return track_old
+            end
+            p_idx += 1
+        end
+
+        // Step 1: Upsert & optionally split the leaf page.
+        local leaf_frame: *PathFrame = &path.frames[path.depth - 1]
+        local plan: LeafEditPlan
+        plan.key = key
+        plan.value = value
+        plan.value_bytes = value_bytes
+        plan.slot_index = leaf_frame.child_index
+        plan.replacing = leaf_frame.found_exact
+        plan.reserved0 = 0
+        plan.reserved1 = 0
+
+        local current_outcome: SplitOutcome
+        crypto.zero_bytes(&current_outcome as *u8, sizeof(SplitOutcome) as u64)
+        local op_status: i32 = apply_leaf_upsert_and_write(
+            context,
+            leaf_frame.page_buffer,
+            &plan,
+            &allocated_list,
+            &current_outcome
+        )
+
+        // Step 2: Propagate updated pointers & splits up to root.
+        if op_status == format.STATUS_OK and path.depth > 1 then
+            local depth_idx: u64 = path.depth - 1
+            while depth_idx > 0 do
+                depth_idx -= 1
+                local parent_frame: *PathFrame = &path.frames[depth_idx]
+                local next_outcome: SplitOutcome
+                crypto.zero_bytes(&next_outcome as *u8, sizeof(SplitOutcome) as u64)
+                op_status = apply_internal_upsert_and_write(
+                    context,
+                    parent_frame.page_buffer,
+                    parent_frame.child_index,
+                    &current_outcome,
+                    &allocated_list,
+                    &next_outcome
+                )
+                if op_status ~= format.STATUS_OK then
+                    break
+                end
+                crypto.copy_bytes(&current_outcome as *u8, &next_outcome as *const u8, sizeof(SplitOutcome) as u64)
+            end
+        end
+
+        // Step 3: Grow a new root if the old root split.
+        local final_root: format.BlockPointer
+        zero_pointer(&final_root)
+        if op_status == format.STATUS_OK then
+            if current_outcome.child_count == 1 then
+                copy_pointer(&final_root, &current_outcome.pointers[0])
+            else
+                local old_root_level: u8 = path.frames[0].level
+                if old_root_level == 255 then
+                    op_status = format.STATUS_OUT_OF_RANGE
+                else
+                    local new_root_buf: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+                    if new_root_buf == nil then
+                        op_status = format.STATUS_NO_MEMORY
+                    else
+                        init_empty_internal_page(new_root_buf, old_root_level + 1, page_bytes)
+                        local k: u32 = 0
+                        while k < current_outcome.child_count do
+                            append_internal_entry(new_root_buf, &current_outcome.minimum_keys[k], &current_outcome.pointers[k])
+                            k += 1
+                        end
+                        op_status = write_cow_page(context, new_root_buf, &allocated_list, &final_root)
+                        storage_io.free_memory(context.backend, new_root_buf, page_bytes as u64)
+                    end
+                end
+            end
+        end
+
+        path_stack_free(context.backend, &path, page_bytes as u64)
+
+        if op_status ~= format.STATUS_OK then
+            retire_block_list(context, &allocated_list)
+            block_list_free(context.backend, &allocated_list)
+            block_list_free(context.backend, &retire_list)
+            return op_status
+        end
+
+        copy_pointer(root, &final_root)
+        retire_block_list(context, &retire_list)
+        block_list_free(context.backend, &allocated_list)
+        block_list_free(context.backend, &retire_list)
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Delete Rebalance / Merge Helpers
+    // ========================================================================
+
+    function delete_leaf_slot(page: *u8, slot_index: u32, metadata_page_bytes: u32)
+        local header: *format.TreePageHeader = page_header_mut(page)
+        local idx: u32 = slot_index
+        while idx + 1 < header.entry_count do
+            local src: *const format.LeafSlot = leaf_slot_const(page as *const u8, idx + 1)
+            local dst: *format.LeafSlot = leaf_slot_mut(page, idx)
+            crypto.copy_bytes(dst as *u8, src as *const u8, LEAF_SLOT_BYTES as u64)
+            idx += 1
+        end
+        header.entry_count -= 1
+        header.free_start_offset -= LEAF_SLOT_BYTES
+        local live: u32 = compute_leaf_live_bytes(page as *const u8)
+        header.reclaimable_free_bytes = (metadata_page_bytes - PAGE_HEADER_BYTES) - live
+    end
+
+    function rebalance_or_write_leaf(
+        context: *const TreeContext,
+        leaf_frame: *PathFrame,
+        parent_frame: *PathFrame,
+        allocated_list: *BlockAddressList,
+        retire_list: *BlockAddressList,
+        step_out: *DeleteStepResult
+    ): i32
+        local page_bytes: u32 = context.metadata_page_bytes
+        local usable_bytes: u32 = page_bytes - PAGE_HEADER_BYTES
+        local leaf: *u8 = leaf_frame.page_buffer
+        local header: *format.TreePageHeader = page_header_mut(leaf)
+        local leaf_live: u32 = compute_leaf_live_bytes(leaf as *const u8)
+        local child_index: u32 = parent_frame.child_index
+
+        // Not underfull: compact if heavily fragmented, write CoW, update 1 parent slot.
+        if header.entry_count > 0 and leaf_live >= (usable_bytes >> 2) then
+            local contiguous: u32 = header.free_end_offset - header.free_start_offset
+            if header.reclaimable_free_bytes > contiguous + (usable_bytes >> 2) then
+                local cmp_status: i32 = compact_leaf_in_place(context.backend, leaf, page_bytes)
+                if cmp_status ~= format.STATUS_OK then
+                    return cmp_status
+                end
+            end
+            local write_status: i32 = write_cow_page(context, leaf, allocated_list, &step_out.pointers[0])
+            if write_status ~= format.STATUS_OK then
+                return write_status
+            end
+            local first: *const format.LeafSlot = leaf_slot_const(leaf as *const u8, 0)
+            copy_key(&step_out.minimum_keys[0], &first.key)
+            step_out.first_index = child_index
+            step_out.old_span = 1
+            step_out.new_span = 1
+            return format.STATUS_OK
+        end
+
+        // Underfull leaf: inspect adjacent sibling (prefer left if available, else right).
+        local parent_header: *const format.TreePageHeader = page_header_const(parent_frame.page_buffer as *const u8)
+        local sib_is_left: bool = child_index > 0
+        local sib_index: u32 = 0
+        local left_index: u32 = 0
+        if sib_is_left then
+            sib_index = child_index - 1
+            left_index = sib_index
+        else
+            sib_index = child_index + 1
+            left_index = child_index
+        end
+        if sib_index >= parent_header.entry_count then
+            return format.STATUS_CORRUPT
+        end
+
+        local sib_entry: *const format.InternalEntry = internal_entry_const(parent_frame.page_buffer as *const u8, sib_index)
+        local sib_buf: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+        if sib_buf == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local read_status: i32 = read_verified_page(context, &sib_entry.child, 0, sib_buf)
+        if read_status ~= format.STATUS_OK then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return read_status
+        end
+
+        local sib_live: u32 = compute_leaf_live_bytes(sib_buf as *const u8)
+        local left_leaf: *const u8 = leaf as *const u8
+        local right_leaf: *const u8 = sib_buf as *const u8
+        if sib_is_left then
+            left_leaf = sib_buf as *const u8
+            right_leaf = leaf as *const u8
+        end
+        local left_count: u32 = page_header_const(left_leaf).entry_count
+        local right_count: u32 = page_header_const(right_leaf).entry_count
+        local total_count: u32 = left_count + right_count
+        local combined_live: u32 = leaf_live + sib_live
+
+        // Option A: Merge both leaves into a single compacted page.
+        if combined_live <= usable_bytes then
+            local track_sib: i32 = block_list_push(context.backend, retire_list, sib_entry.child.block_address)
+            if track_sib ~= format.STATUS_OK then
+                storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+                return track_sib
+            end
+            local merged_buf: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+            if merged_buf == nil then
+                storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+                return format.STATUS_NO_MEMORY
+            end
+            build_leaf_from_pair_range(left_leaf, right_leaf, 0, total_count, merged_buf, page_bytes)
+            local write_status: i32 = write_cow_page(context, merged_buf, allocated_list, &step_out.pointers[0])
+            if write_status == format.STATUS_OK then
+                local first: *const format.LeafSlot = leaf_slot_const(merged_buf as *const u8, 0)
+                copy_key(&step_out.minimum_keys[0], &first.key)
+                step_out.first_index = left_index
+                step_out.old_span = 2
+                step_out.new_span = 1
+            end
+            storage_io.free_memory(context.backend, merged_buf, page_bytes as u64)
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return write_status
+        end
+
+        // Option B: Borrow / rebalance across left and right leaves.
+        local target_half: u32 = combined_live >> 1
+        local best_split: u32 = left_count
+        local best_diff: u32 = 0xFFFF_FFFF
+        local prefix_bytes: u32 = 0
+        local idx: u32 = 0
+        while idx + 1 < total_count do
+            local item_cost: u32 = 0
+            if idx < left_count then
+                item_cost = record_byte_cost(leaf_slot_const(left_leaf, idx).value_bytes as u64)
+            else
+                item_cost = record_byte_cost(leaf_slot_const(right_leaf, idx - left_count).value_bytes as u64)
+            end
+            prefix_bytes += item_cost
+            local suffix_bytes: u32 = combined_live - prefix_bytes
+            if prefix_bytes <= usable_bytes and suffix_bytes <= usable_bytes then
+                local diff: u32 = 0
+                if prefix_bytes >= target_half then
+                    diff = prefix_bytes - target_half
+                else
+                    diff = target_half - prefix_bytes
+                end
+                if diff < best_diff then
+                    best_diff = diff
+                    best_split = idx + 1
+                end
+            end
+            idx += 1
+        end
+
+        // If no rebalancing improves the boundary (e.g., sibling holds one huge record), just write our leaf.
+        if best_split == left_count then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            local cmp_status: i32 = compact_leaf_in_place(context.backend, leaf, page_bytes)
+            if cmp_status ~= format.STATUS_OK then
+                return cmp_status
+            end
+            local write_status: i32 = write_cow_page(context, leaf, allocated_list, &step_out.pointers[0])
+            if write_status ~= format.STATUS_OK then
+                return write_status
+            end
+            local first: *const format.LeafSlot = leaf_slot_const(leaf as *const u8, 0)
+            copy_key(&step_out.minimum_keys[0], &first.key)
+            step_out.first_index = child_index
+            step_out.old_span = 1
+            step_out.new_span = 1
+            return format.STATUS_OK
+        end
+
+        local track_sib: i32 = block_list_push(context.backend, retire_list, sib_entry.child.block_address)
+        if track_sib ~= format.STATUS_OK then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return track_sib
+        end
+
+        local scratch: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+        if scratch == nil then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return format.STATUS_NO_MEMORY
+        end
+
+        build_leaf_from_pair_range(left_leaf, right_leaf, 0, best_split, scratch, page_bytes)
+        local status0: i32 = write_cow_page(context, scratch, allocated_list, &step_out.pointers[0])
+        if status0 == format.STATUS_OK then
+            local f0: *const format.LeafSlot = leaf_slot_const(scratch as *const u8, 0)
+            copy_key(&step_out.minimum_keys[0], &f0.key)
+            build_leaf_from_pair_range(left_leaf, right_leaf, best_split, total_count, scratch, page_bytes)
+            status0 = write_cow_page(context, scratch, allocated_list, &step_out.pointers[1])
+            if status0 == format.STATUS_OK then
+                local f1: *const format.LeafSlot = leaf_slot_const(scratch as *const u8, 0)
+                copy_key(&step_out.minimum_keys[1], &f1.key)
+                step_out.first_index = left_index
+                step_out.old_span = 2
+                step_out.new_span = 2
+            end
+        end
+
+        storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+        storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+        return status0
+    end
+
+    function apply_delete_step_to_internal(page: *u8, step: *const DeleteStepResult, metadata_page_bytes: u32)
+        local header: *format.TreePageHeader = page_header_mut(page)
+        if step.old_span == 1 and step.new_span == 1 then
+            local dst: *format.InternalEntry = internal_entry_mut(page, step.first_index)
+            copy_key(&dst.minimum_key, &step.minimum_keys[0])
+            copy_pointer(&dst.child, &step.pointers[0])
+        elseif step.old_span == 2 and step.new_span == 2 then
+            local dst0: *format.InternalEntry = internal_entry_mut(page, step.first_index)
+            copy_key(&dst0.minimum_key, &step.minimum_keys[0])
+            copy_pointer(&dst0.child, &step.pointers[0])
+            local dst1: *format.InternalEntry = internal_entry_mut(page, step.first_index + 1)
+            copy_key(&dst1.minimum_key, &step.minimum_keys[1])
+            copy_pointer(&dst1.child, &step.pointers[1])
+        else
+            // old_span == 2, new_span == 1: merge two adjacent entries into one and shift tail left by 1.
+            local dst0: *format.InternalEntry = internal_entry_mut(page, step.first_index)
+            copy_key(&dst0.minimum_key, &step.minimum_keys[0])
+            copy_pointer(&dst0.child, &step.pointers[0])
+            local idx: u32 = step.first_index + 1
+            while idx + 1 < header.entry_count do
+                local src: *const format.InternalEntry = internal_entry_const(page as *const u8, idx + 1)
+                local dst: *format.InternalEntry = internal_entry_mut(page, idx)
+                crypto.copy_bytes(dst as *u8, src as *const u8, INTERNAL_ENTRY_BYTES as u64)
+                idx += 1
+            end
+            header.entry_count -= 1
+            header.free_start_offset -= INTERNAL_ENTRY_BYTES
+            header.free_end_offset = metadata_page_bytes
+            header.reclaimable_free_bytes = metadata_page_bytes - header.free_start_offset
+        end
+    end
+
+    function rebalance_or_write_internal(
+        context: *const TreeContext,
+        node_frame: *PathFrame,
+        parent_frame: *PathFrame,
+        allocated_list: *BlockAddressList,
+        retire_list: *BlockAddressList,
+        step_out: *DeleteStepResult
+    ): i32
+        local page_bytes: u32 = context.metadata_page_bytes
+        local node: *u8 = node_frame.page_buffer
+        local header: *format.TreePageHeader = page_header_mut(node)
+        local level: u8 = header.level
+        local fanout: u32 = max_internal_fanout(page_bytes)
+        local min_entries: u32 = fanout >> 2
+        if min_entries < 2 then
+            min_entries = 2
+        end
+        local child_index: u32 = parent_frame.child_index
+
+        if header.entry_count >= min_entries then
+            local write_status: i32 = write_cow_page(context, node, allocated_list, &step_out.pointers[0])
+            if write_status ~= format.STATUS_OK then
+                return write_status
+            end
+            local first: *const format.InternalEntry = internal_entry_const(node as *const u8, 0)
+            copy_key(&step_out.minimum_keys[0], &first.minimum_key)
+            step_out.first_index = child_index
+            step_out.old_span = 1
+            step_out.new_span = 1
+            return format.STATUS_OK
+        end
+
+        // Underfull internal node: read adjacent sibling.
+        local parent_header: *const format.TreePageHeader = page_header_const(parent_frame.page_buffer as *const u8)
+        local sib_is_left: bool = child_index > 0
+        local sib_index: u32 = 0
+        local left_index: u32 = 0
+        if sib_is_left then
+            sib_index = child_index - 1
+            left_index = sib_index
+        else
+            sib_index = child_index + 1
+            left_index = child_index
+        end
+        if sib_index >= parent_header.entry_count then
+            return format.STATUS_CORRUPT
+        end
+
+        local sib_entry: *const format.InternalEntry = internal_entry_const(parent_frame.page_buffer as *const u8, sib_index)
+        local sib_buf: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+        if sib_buf == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        local read_status: i32 = read_verified_page(context, &sib_entry.child, level as i32, sib_buf)
+        if read_status ~= format.STATUS_OK then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return read_status
+        end
+
+        local track_sib: i32 = block_list_push(context.backend, retire_list, sib_entry.child.block_address)
+        if track_sib ~= format.STATUS_OK then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return track_sib
+        end
+
+        local left_node: *const u8 = node as *const u8
+        local right_node: *const u8 = sib_buf as *const u8
+        if sib_is_left then
+            left_node = sib_buf as *const u8
+            right_node = node as *const u8
+        end
+        local left_count: u32 = page_header_const(left_node).entry_count
+        local right_count: u32 = page_header_const(right_node).entry_count
+        local total_count: u32 = left_count + right_count
+
+        local scratch: *u8 = storage_io.allocate_memory(context.backend, page_bytes as u64)
+        if scratch == nil then
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return format.STATUS_NO_MEMORY
+        end
+
+        if total_count <= fanout then
+            // Merge both internal nodes into 1 page.
+            init_empty_internal_page(scratch, level, page_bytes)
+            local idx: u32 = 0
+            while idx < left_count do
+                local e: *const format.InternalEntry = internal_entry_const(left_node, idx)
+                append_internal_entry(scratch, &e.minimum_key, &e.child)
+                idx += 1
+            end
+            idx = 0
+            while idx < right_count do
+                local e: *const format.InternalEntry = internal_entry_const(right_node, idx)
+                append_internal_entry(scratch, &e.minimum_key, &e.child)
+                idx += 1
+            end
+            local write_status: i32 = write_cow_page(context, scratch, allocated_list, &step_out.pointers[0])
+            if write_status == format.STATUS_OK then
+                local f0: *const format.InternalEntry = internal_entry_const(scratch as *const u8, 0)
+                copy_key(&step_out.minimum_keys[0], &f0.minimum_key)
+                step_out.first_index = left_index
+                step_out.old_span = 2
+                step_out.new_span = 1
+            end
+            storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+            storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+            return write_status
+        end
+
+        // Rebalance evenly across 2 internal pages.
+        local split_idx: u32 = total_count >> 1
+        local half: u32 = 0
+        local op_status: i32 = format.STATUS_OK
+        while half < 2 do
+            local r_start: u32 = 0
+            local r_end: u32 = split_idx
+            if half == 1 then
+                r_start = split_idx
+                r_end = total_count
+            end
+            init_empty_internal_page(scratch, level, page_bytes)
+            local v: u32 = r_start
+            while v < r_end do
+                if v < left_count then
+                    local e: *const format.InternalEntry = internal_entry_const(left_node, v)
+                    append_internal_entry(scratch, &e.minimum_key, &e.child)
+                else
+                    local e: *const format.InternalEntry = internal_entry_const(right_node, v - left_count)
+                    append_internal_entry(scratch, &e.minimum_key, &e.child)
+                end
+                v += 1
+            end
+            op_status = write_cow_page(context, scratch, allocated_list, &step_out.pointers[half])
+            if op_status ~= format.STATUS_OK then
+                break
+            end
+            local f: *const format.InternalEntry = internal_entry_const(scratch as *const u8, 0)
+            copy_key(&step_out.minimum_keys[half], &f.minimum_key)
+            half += 1
+        end
+        if op_status == format.STATUS_OK then
+            step_out.first_index = left_index
+            step_out.old_span = 2
+            step_out.new_span = 2
+        end
+
+        storage_io.free_memory(context.backend, scratch, page_bytes as u64)
+        storage_io.free_memory(context.backend, sib_buf, page_bytes as u64)
+        return op_status
+    end
+
+    // ========================================================================
+    // Exported Operation 4: delete_record
+    // ========================================================================
+
+    export function delete_record(
+        context: *TreeContext,
+        root: *format.BlockPointer,
+        key: *const format.TreeKey
+    ): i32
+        local status: i32 = validate_context_for_write(context)
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if root == nil or key == nil then
+            return format.STATUS_INVALID
+        end
+        if root.block_address == 0 then
+            return format.STATUS_NOT_FOUND
+        end
+
+        local page_bytes: u32 = context.metadata_page_bytes
+        local path: PathStack
+        path_stack_init(&path)
+
+        local descend_status: i32 = descend_to_leaf(context, root as *const format.BlockPointer, key, false, &path)
+        if descend_status ~= format.STATUS_OK then
+            path_stack_free(context.backend, &path, page_bytes as u64)
+            return descend_status
+        end
+
+        local leaf_frame: *PathFrame = &path.frames[path.depth - 1]
+        if leaf_frame.found_exact == 0 then
+            path_stack_free(context.backend, &path, page_bytes as u64)
+            return format.STATUS_NOT_FOUND
+        end
+
+        local allocated_list: BlockAddressList
+        block_list_init(&allocated_list)
+        local retire_list: BlockAddressList
+        block_list_init(&retire_list)
+
+        local p_idx: u64 = 0
+        while p_idx < path.depth do
+            local track_old: i32 = block_list_push(context.backend, &retire_list, path.frames[p_idx].old_pointer.block_address)
+            if track_old ~= format.STATUS_OK then
+                path_stack_free(context.backend, &path, page_bytes as u64)
+                block_list_free(context.backend, &retire_list)
+                return track_old
+            end
+            p_idx += 1
+        end
+
+        delete_leaf_slot(leaf_frame.page_buffer, leaf_frame.child_index, page_bytes)
+
+        // Single-leaf root case: collapse to empty tree when last record is removed.
+        if path.depth == 1 then
+            local header: *const format.TreePageHeader = page_header_const(leaf_frame.page_buffer as *const u8)
+            if header.entry_count == 0 then
+                path_stack_free(context.backend, &path, page_bytes as u64)
+                zero_pointer(root)
+                retire_block_list(context, &retire_list)
+                block_list_free(context.backend, &retire_list)
+                return format.STATUS_OK
+            end
+            local cmp_status: i32 = compact_leaf_in_place(context.backend, leaf_frame.page_buffer, page_bytes)
+            local new_root: format.BlockPointer
+            zero_pointer(&new_root)
+            if cmp_status == format.STATUS_OK then
+                cmp_status = write_cow_page(context, leaf_frame.page_buffer, &allocated_list, &new_root)
+            end
+            path_stack_free(context.backend, &path, page_bytes as u64)
+            if cmp_status ~= format.STATUS_OK then
+                retire_block_list(context, &allocated_list)
+                block_list_free(context.backend, &allocated_list)
+                block_list_free(context.backend, &retire_list)
+                return cmp_status
+            end
+            copy_pointer(root, &new_root)
+            retire_block_list(context, &retire_list)
+            block_list_free(context.backend, &allocated_list)
+            block_list_free(context.backend, &retire_list)
+            return format.STATUS_OK
+        end
+
+        // Multi-level tree: rebalance/merge leaf with sibling, then ascend to root.
+        local step: DeleteStepResult
+        crypto.zero_bytes(&step as *u8, sizeof(DeleteStepResult) as u64)
+        local op_status: i32 = rebalance_or_write_leaf(
+            context,
+            leaf_frame,
+            &path.frames[path.depth - 2],
+            &allocated_list,
+            &retire_list,
+            &step
+        )
+
+        local final_root: format.BlockPointer
+        zero_pointer(&final_root)
+
+        if op_status == format.STATUS_OK then
+            local depth_idx: u64 = path.depth - 1
+            while depth_idx > 0 do
+                depth_idx -= 1
+                local node_frame: *PathFrame = &path.frames[depth_idx]
+                apply_delete_step_to_internal(node_frame.page_buffer, &step, page_bytes)
+
+                if depth_idx == 0 then
+                    local root_header: *const format.TreePageHeader = page_header_const(node_frame.page_buffer as *const u8)
+                    if root_header.entry_count == 1 then
+                        // Root collapse! Promote single remaining child to become the new root.
+                        local only_child: *const format.InternalEntry = internal_entry_const(node_frame.page_buffer as *const u8, 0)
+                        copy_pointer(&final_root, &only_child.child)
+                    else
+                        op_status = write_cow_page(context, node_frame.page_buffer, &allocated_list, &final_root)
+                    end
+                else
+                    local next_step: DeleteStepResult
+                    crypto.zero_bytes(&next_step as *u8, sizeof(DeleteStepResult) as u64)
+                    op_status = rebalance_or_write_internal(
+                        context,
+                        node_frame,
+                        &path.frames[depth_idx - 1],
+                        &allocated_list,
+                        &retire_list,
+                        &next_step
+                    )
+                    if op_status ~= format.STATUS_OK then
+                        break
+                    end
+                    crypto.copy_bytes(&step as *u8, &next_step as *const u8, sizeof(DeleteStepResult) as u64)
+                end
+            end
+        end
+
+        path_stack_free(context.backend, &path, page_bytes as u64)
+
+        if op_status ~= format.STATUS_OK then
+            retire_block_list(context, &allocated_list)
+            block_list_free(context.backend, &allocated_list)
+            block_list_free(context.backend, &retire_list)
+            return op_status
+        end
+
+        copy_pointer(root, &final_root)
+        retire_block_list(context, &retire_list)
+        block_list_free(context.backend, &allocated_list)
+        block_list_free(context.backend, &retire_list)
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Exported Operation 5: verify_tree (Iterative Full Merkle Scrub)
+    // ========================================================================
+
+    export function verify_tree(
+        context: *TreeContext,
+        root: *const format.BlockPointer,
+        out_pages: *u64,
+        out_records: *u64
+    ): i32
+        local status: i32 = validate_context_for_read(context)
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if root == nil then
+            return format.STATUS_INVALID
+        end
+        if root.block_address == 0 then
+            if out_pages ~= nil then
+                out_pages.* = 0
+            end
+            if out_records ~= nil then
+                out_records.* = 0
+            end
+            return format.STATUS_OK
+        end
+
+        local page_bytes: u64 = context.metadata_page_bytes as u64
+        local page_buffer: *u8 = storage_io.allocate_memory(context.backend, page_bytes)
+        if page_buffer == nil then
+            return format.STATUS_NO_MEMORY
+        end
+
+        // 1 bit per 8-byte aligned cell inside the page -> page_bytes / 64 bytes (zero overlap check in O(page_bytes))
+        local bitmap_bytes: u64 = page_bytes >> 6
+        local overlap_bitmap: *u8 = storage_io.allocate_memory(context.backend, bitmap_bytes)
+        if overlap_bitmap == nil then
+            storage_io.free_memory(context.backend, page_buffer, page_bytes)
+            return format.STATUS_NO_MEMORY
+        end
+
+        local stack: VerifyStack
+        verify_stack_init(&stack)
+
+        local root_frame: VerifyFrame
+        crypto.zero_bytes(&root_frame as *u8, sizeof(VerifyFrame) as u64)
+        copy_pointer(&root_frame.pointer, root)
+        root_frame.expected_level = -1
+        root_frame.is_root = 1
+
+        local op_status: i32 = verify_stack_push(context.backend, &stack, &root_frame)
+        local total_pages: u64 = 0
+        local total_records: u64 = 0
+
+        while op_status == format.STATUS_OK and stack.count > 0 do
+            stack.count -= 1
+            local current: VerifyFrame
+            crypto.copy_bytes(&current as *u8, &stack.frames[stack.count] as *const u8, sizeof(VerifyFrame) as u64)
+
+            op_status = read_verified_page(context, &current.pointer, current.expected_level, page_buffer)
+            if op_status ~= format.STATUS_OK then
+                break
+            end
+            total_pages += 1
+
+            local header: *const format.TreePageHeader = page_header_const(page_buffer as *const u8)
+            if header.entry_count == 0 and current.is_root == 0 then
+                op_status = format.STATUS_CORRUPT
+                break
+            end
+            if current.is_root ~= 0 and header.level > 0 and header.entry_count < 2 then
+                op_status = format.STATUS_CORRUPT
+                break
+            end
+
+            if header.level == 0 then
+                crypto.zero_bytes(overlap_bitmap, bitmap_bytes)
+                local prev_key: format.TreeKey
+                local has_prev: bool = false
+                local idx: u32 = 0
+                while idx < header.entry_count do
+                    local slot: *const format.LeafSlot = leaf_slot_const(page_buffer as *const u8, idx)
+                    if slot.key.flags ~= 0 or slot.key.reserved ~= 0 or slot.reserved ~= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if has_prev and format.compare_keys(&prev_key, &slot.key) >= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if idx == 0 and current.has_lower_bound ~= 0 then
+                        if format.compare_keys(&slot.key, &current.lower_bound) ~= 0 then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                    end
+                    if current.has_lower_bound ~= 0 and format.compare_keys(&slot.key, &current.lower_bound) < 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if current.has_upper_bound ~= 0 and format.compare_keys(&slot.key, &current.upper_bound) >= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if (slot.value_offset & 7) ~= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    local val_end: u64 = (slot.value_offset as u64) + (slot.value_bytes as u64)
+                    if slot.value_offset < header.free_end_offset or val_end > page_bytes then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if slot.value_bytes > 0 then
+                        local first_cell: u64 = (slot.value_offset as u64) >> 3
+                        local cell_count: u64 = format.align_up_8(slot.value_bytes as u64) >> 3
+                        local cell: u64 = first_cell
+                        local cell_end: u64 = first_cell + cell_count
+                        while cell < cell_end do
+                            local byte_idx: u64 = cell >> 3
+                            local bit_mask: u8 = (1 as u8) << ((cell & 7) as u8)
+                            if (overlap_bitmap[byte_idx] & bit_mask) ~= 0 then
+                                op_status = format.STATUS_CORRUPT
+                                break
+                            end
+                            overlap_bitmap[byte_idx] = overlap_bitmap[byte_idx] | bit_mask
+                            cell += 1
+                        end
+                        if op_status ~= format.STATUS_OK then
+                            break
+                        end
+                    end
+                    copy_key(&prev_key, &slot.key)
+                    has_prev = true
+                    idx += 1
+                end
+                if op_status == format.STATUS_OK then
+                    total_records += header.entry_count as u64
+                end
+            else
+                local prev_key: format.TreeKey
+                local has_prev: bool = false
+                local idx: u32 = 0
+                while idx < header.entry_count do
+                    local entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, idx)
+                    if entry.minimum_key.flags ~= 0 or entry.minimum_key.reserved ~= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if has_prev and format.compare_keys(&prev_key, &entry.minimum_key) >= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    if idx == 0 and current.has_lower_bound ~= 0 then
+                        if format.compare_keys(&entry.minimum_key, &current.lower_bound) ~= 0 then
+                            op_status = format.STATUS_CORRUPT
+                            break
+                        end
+                    end
+                    if current.has_upper_bound ~= 0 and format.compare_keys(&entry.minimum_key, &current.upper_bound) >= 0 then
+                        op_status = format.STATUS_CORRUPT
+                        break
+                    end
+                    copy_key(&prev_key, &entry.minimum_key)
+                    has_prev = true
+                    idx += 1
+                end
+
+                // Push children in reverse order so leftmost visits first.
+                if op_status == format.STATUS_OK then
+                    local push_idx: u32 = header.entry_count
+                    while push_idx > 0 do
+                        push_idx -= 1
+                        local entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, push_idx)
+                        local child_frame: VerifyFrame
+                        crypto.zero_bytes(&child_frame as *u8, sizeof(VerifyFrame) as u64)
+                        copy_pointer(&child_frame.pointer, &entry.child)
+                        copy_key(&child_frame.lower_bound, &entry.minimum_key)
+                        child_frame.has_lower_bound = 1
+                        if push_idx + 1 < header.entry_count then
+                            local next_entry: *const format.InternalEntry = internal_entry_const(page_buffer as *const u8, push_idx + 1)
+                            copy_key(&child_frame.upper_bound, &next_entry.minimum_key)
+                            child_frame.has_upper_bound = 1
+                        elseif current.has_upper_bound ~= 0 then
+                            copy_key(&child_frame.upper_bound, &current.upper_bound)
+                            child_frame.has_upper_bound = 1
+                        end
+                        child_frame.expected_level = (header.level as i32) - 1
+                        child_frame.is_root = 0
+                        op_status = verify_stack_push(context.backend, &stack, &child_frame)
+                        if op_status ~= format.STATUS_OK then
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        verify_stack_free(context.backend, &stack)
+        storage_io.free_memory(context.backend, overlap_bitmap, bitmap_bytes)
+        storage_io.free_memory(context.backend, page_buffer, page_bytes)
+
+        if op_status == format.STATUS_OK then
+            if out_pages ~= nil then
+                out_pages.* = total_pages
+            end
+            if out_records ~= nil then
+                out_records.* = total_records
+            end
+        end
+        return op_status
+    end
+
+end
