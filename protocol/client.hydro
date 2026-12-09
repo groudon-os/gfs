@@ -1,0 +1,1206 @@
+// user/gfs/protocol/client.hydro — Groudon Storage Protocol v1 Client Library
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/gfs/protocol/client.hydro -o user/gfs/protocol/client.asm
+// Plain English inside and out. Zero C-isms. Zero arbitrary limits. Dual-arch sysv_x64 + aapcs64.
+
+import "user/gfs/protocol/storage_protocol.hydro" as proto
+import "user/gfs/core/format.hydro" as format
+
+// ---- Transport & Framing Constants ----
+
+export const MAX_INLINE_PAYLOAD_BYTES: u64 = 3840
+
+// ---- Honest Save Strategy Policy Flags & Outcomes ----
+
+export const SAVE_ALLOW_TEMP_RENAME: u32       = 1 << 0
+export const SAVE_ALLOW_IN_PLACE_FALLBACK: u32 = 1 << 1
+
+export const SAVE_STRATEGY_UNSUPPORTED: u32           = 0
+export const SAVE_STRATEGY_ATOMIC_TRANSACTION: u32    = 1
+export const SAVE_STRATEGY_TEMP_RENAME: u32           = 2
+export const SAVE_STRATEGY_ATOMIC_OBJECT_REPLACE: u32 = 3
+export const SAVE_STRATEGY_IN_PLACE: u32              = 4
+
+// ---- Pre-Flight Copy Check Outcomes ----
+
+export const PREFLIGHT_OK: u32                      = 0
+export const PREFLIGHT_OK_CLONE_ELIGIBLE: u32       = 1
+export const PREFLIGHT_READ_ONLY_VOLUME: u32        = 2
+export const PREFLIGHT_EXCEEDS_MAX_FILE_SIZE: u32   = 3
+export const PREFLIGHT_EXCEEDS_MAX_NAME_LENGTH: u32 = 4
+export const PREFLIGHT_FORBIDDEN_CHARACTER: u32     = 5
+export const PREFLIGHT_INVALID_NAME: u32            = 6
+export const PREFLIGHT_INVALID_ARGUMENT: u32        = 7
+
+// ---- Iterative Walker Outcomes (negative values are canonical format.STATUS_*) ----
+
+export const PATH_WALK_DONE: i32      = 0
+export const PATH_WALK_COMPONENT: i32 = 1
+
+export const LIST_WALK_DONE: i32      = 0
+export const LIST_WALK_ENTRY: i32     = 1
+
+// ---- SetObjectInfoRequest.field_mask Bits ----
+
+export const SET_OBJECT_INFO_FIELD_MODIFIED: u64 = 1 << 0
+export const SET_OBJECT_INFO_FIELD_CREATED: u64  = 1 << 1
+export const SET_OBJECT_INFO_FIELD_QUOTA: u64    = 1 << 2
+export const SET_OBJECT_INFO_FIELD_FLAGS: u64    = 1 << 3
+export const SET_OBJECT_INFO_FIELD_KEY_SLOT: u64 = 1 << 4
+
+// ---- Public Client Structures (layout=c, verified by const assert) ----
+
+export struct ByteSpan
+    data:       *const u8
+    byte_count: u64
+end
+const assert(sizeof(ByteSpan) == 16)
+
+export struct PathWalker
+    path:       *const u8
+    byte_count: u64
+    cursor:     u64
+    started:    u32
+    reserved:   u32
+end
+const assert(sizeof(PathWalker) == 32)
+
+export struct DirectoryListWalker
+    buffer:     *const u8
+    byte_count: u64
+    cursor:     u64
+end
+const assert(sizeof(DirectoryListWalker) == 24)
+
+export struct ParsedListEntry
+    entry:          proto.DirectoryListEntry
+    inline_name:    ByteSpan
+    name_truncated: u32
+    reserved:       u32
+end
+const assert(sizeof(ParsedListEntry) == 56)
+
+// Caller-supplied name descriptor supporting automatic inline vs registered VmObj slab selection.
+export struct NameInput
+    inline_data:      *const u8
+    byte_count:       u64
+    slab_offset:      u64
+    slab_id:          u32
+    max_inline_bytes: u32
+end
+const assert(sizeof(NameInput) == 32)
+
+export struct OpenChildParams
+    request_id:       u64
+    parent_object_id: u64
+    transaction_id:   u64
+    requested_rights: u32
+    open_flags:       u32
+    name:             NameInput
+end
+const assert(sizeof(OpenChildParams) == 64)
+
+export struct CreateObjectParams
+    request_id:       u64
+    parent_object_id: u64
+    transaction_id:   u64
+    kind:             u16
+    create_flags:     u16
+    requested_rights: u32
+    name:             NameInput
+end
+const assert(sizeof(CreateObjectParams) == 64)
+
+export struct RenameChildParams
+    request_id:               u64
+    source_directory_id:      u64
+    destination_directory_id: u64
+    transaction_id:           u64
+    rename_flags:             u32
+    reserved:                 u32
+    source_name:              NameInput
+    destination_name:         NameInput
+end
+const assert(sizeof(RenameChildParams) == 104)
+
+export struct ListDirectoryParams
+    request_id:          u64
+    directory_object_id: u64
+    transaction_id:      u64
+    cursor:              proto.DirectoryCursor
+    output_slab:         proto.NameSpan
+end
+const assert(sizeof(ListDirectoryParams) == 64)
+
+export struct TransferParams
+    request_id:        u64
+    object_id:         u64
+    transaction_id:    u64
+    file_offset:       u64
+    slab_offset:       u64
+    byte_count:        u64
+    inline_write_data: *const u8
+    slab_id:           u32
+    operation:         u16
+    flags:             u16
+end
+const assert(sizeof(TransferParams) == 64)
+
+export struct CloneRangeParams
+    request_id:         u64
+    target_object_id:   u64
+    transaction_id:     u64
+    source_object_id:   u64
+    source_file_offset: u64
+    target_file_offset: u64
+    byte_count:         u64
+end
+const assert(sizeof(CloneRangeParams) == 56)
+
+export struct SetObjectInfoParams
+    request_id:     u64
+    object_id:      u64
+    transaction_id: u64
+    info:           proto.SetObjectInfoRequest
+end
+const assert(sizeof(SetObjectInfoParams) == 72)
+
+region text
+
+    // ---- Internal Alignment-Safe Byte Helpers (zero external runtime deps) ----
+
+    function copy_bytes_exact(destination: *u8, source: *const u8, byte_count: u64)
+        local index: u64 = 0
+        while index < byte_count do
+            destination[index] = source[index]
+            index += 1
+        end
+    end
+
+    function volume_identifiers_match_nonzero(left: *const proto.VolumeInfo, right: *const proto.VolumeInfo): bool
+        local any_nonzero: u8 = 0
+        local index: u64 = 0
+        while index < 16 do
+            local left_byte: u8 = left.volume_identifier[index]
+            local right_byte: u8 = right.volume_identifier[index]
+            if left_byte ~= right_byte then
+                return false
+            end
+            any_nonzero = any_nonzero | left_byte
+            index += 1
+        end
+        return any_nonzero ~= 0
+    end
+
+    function write_request_header(
+        output_buffer: *u8,
+        request_id: u64,
+        object_id: u64,
+        transaction_id: u64,
+        operation: u16,
+        flags: u16
+    )
+        local header: proto.MessageHeader = { ..0 }
+        proto.write_protocol_magic(&header.magic[0])
+        header.request_id = request_id
+        header.object_id = object_id
+        header.transaction_id = transaction_id
+        header.operation = operation
+        header.flags = flags
+        header.status = 0
+        header.payload_bytes = 0
+        header.auxiliary = 0
+        copy_bytes_exact(output_buffer, (&header) as *const u8, sizeof(proto.MessageHeader) as u64)
+    end
+
+    function patch_header_payload_and_flags(output_buffer: *u8, flags: u16, payload_bytes: u32)
+        local header: proto.MessageHeader = { ..0 }
+        copy_bytes_exact((&header) as *u8, output_buffer as *const u8, sizeof(proto.MessageHeader) as u64)
+        header.flags = flags
+        header.payload_bytes = payload_bytes
+        copy_bytes_exact(output_buffer, (&header) as *const u8, sizeof(proto.MessageHeader) as u64)
+    end
+
+    // Resolves a NameInput into a wire NameSpan (either inline or registered VmObj slab).
+    // Returns (status, inline_bytes_used).
+    // On STATUS_OK:
+    //   - If out_span.slab_id == 0: inline mode was chosen (inline_bytes_used == input.byte_count).
+    //   - If out_span.slab_id ~= 0: slab mode was chosen (inline_bytes_used == 0).
+    function resolve_name_input(
+        input: *const NameInput,
+        remaining_inline_budget: u64,
+        inline_offset: u64,
+        out_span: *proto.NameSpan
+    ): (i32, u64)
+        if input.byte_count == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local effective_limit: u64 = remaining_inline_budget
+        if input.max_inline_bytes ~= 0 and (input.max_inline_bytes as u64) < effective_limit then
+            effective_limit = input.max_inline_bytes as u64
+        end
+
+        if input.byte_count <= effective_limit and (input.inline_data as u64) ~= 0 then
+            out_span.slab_id = 0
+            out_span.reserved = 0
+            out_span.slab_offset = inline_offset
+            out_span.byte_count = input.byte_count
+            return format.STATUS_OK, input.byte_count
+        end
+
+        if input.slab_id ~= 0 then
+            out_span.slab_id = input.slab_id
+            out_span.reserved = 0
+            out_span.slab_offset = input.slab_offset
+            out_span.byte_count = input.byte_count
+            return format.STATUS_OK, 0
+        end
+
+        if input.byte_count > effective_limit then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+        return format.STATUS_INVALID, 0
+    end
+
+    // =========================================================================
+    // 1. Honest Save Strategy Selector
+    // =========================================================================
+
+    export function select_save_strategy(volume_info: *const proto.VolumeInfo, policy_flags: u32): u32
+        if (volume_info as u64) == 0 then
+            return SAVE_STRATEGY_UNSUPPORTED
+        end
+
+        local capabilities: u64 = volume_info.capabilities
+        if (capabilities & proto.CAPABILITY_WRITABLE) == 0 then
+            return SAVE_STRATEGY_UNSUPPORTED
+        end
+
+        if (capabilities & proto.CAPABILITY_ATOMIC_TRANSACTION) ~= 0 then
+            return SAVE_STRATEGY_ATOMIC_TRANSACTION
+        end
+
+        if (capabilities & proto.CAPABILITY_ATOMIC_RENAME) ~= 0 and (policy_flags & SAVE_ALLOW_TEMP_RENAME) ~= 0 then
+            return SAVE_STRATEGY_TEMP_RENAME
+        end
+
+        if (capabilities & proto.CAPABILITY_ATOMIC_OBJECT_REPLACE) ~= 0 then
+            return SAVE_STRATEGY_ATOMIC_OBJECT_REPLACE
+        end
+
+        if (policy_flags & SAVE_ALLOW_IN_PLACE_FALLBACK) ~= 0 then
+            return SAVE_STRATEGY_IN_PLACE
+        end
+
+        return SAVE_STRATEGY_UNSUPPORTED
+    end
+
+    // =========================================================================
+    // 2. Pre-Flight Copy Validator
+    // =========================================================================
+
+    export function preflight_copy_check(
+        source_volume: *const proto.VolumeInfo,
+        destination_volume: *const proto.VolumeInfo,
+        file_size_bytes: u64,
+        name: *const u8,
+        name_bytes: u64
+    ): u32
+        if (destination_volume as u64) == 0 then
+            return PREFLIGHT_INVALID_ARGUMENT
+        end
+
+        if (destination_volume.capabilities & proto.CAPABILITY_WRITABLE) == 0 then
+            return PREFLIGHT_READ_ONLY_VOLUME
+        end
+
+        if name_bytes == 0 or (name as u64) == 0 then
+            return PREFLIGHT_INVALID_NAME
+        end
+
+        if name_bytes == 1 and name[0] == '.' then
+            return PREFLIGHT_INVALID_NAME
+        end
+
+        if name_bytes == 2 and name[0] == '.' and name[1] == '.' then
+            return PREFLIGHT_INVALID_NAME
+        end
+
+        if file_size_bytes > destination_volume.max_file_bytes then
+            return PREFLIGHT_EXCEEDS_MAX_FILE_SIZE
+        end
+
+        if name_bytes > destination_volume.max_name_bytes then
+            return PREFLIGHT_EXCEEDS_MAX_NAME_LENGTH
+        end
+
+        local index: u64 = 0
+        while index < name_bytes do
+            local byte_value: u8 = name[index]
+            if byte_value == 0 or byte_value == '/' then
+                return PREFLIGHT_INVALID_NAME
+            end
+            if proto.ascii_char_forbidden(destination_volume, byte_value) then
+                return PREFLIGHT_FORBIDDEN_CHARACTER
+            end
+            index += 1
+        end
+
+        if (source_volume as u64) ~= 0 then
+            local src_clone: bool = (source_volume.capabilities & proto.CAPABILITY_CLONE_RANGE) ~= 0
+            local dst_clone: bool = (destination_volume.capabilities & proto.CAPABILITY_CLONE_RANGE) ~= 0
+            if src_clone and dst_clone and volume_identifiers_match_nonzero(source_volume, destination_volume) then
+                return PREFLIGHT_OK_CLONE_ELIGIBLE
+            end
+        end
+
+        return PREFLIGHT_OK
+    end
+
+    // =========================================================================
+    // 3. Iterative Arbitrary-Depth Relative Path Splitter
+    // =========================================================================
+
+    export function init_path_walker(walker: *PathWalker, path: *const u8, byte_count: u64): i32
+        if (walker as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if byte_count ~= 0 and (path as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        walker.path = path
+        walker.byte_count = byte_count
+        walker.cursor = 0
+        walker.started = 0
+        walker.reserved = 0
+        return format.STATUS_OK
+    end
+
+    export function next_path_component(walker: *PathWalker, out_component: *ByteSpan): i32
+        if (walker as u64) == 0 or (out_component as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        out_component.data = 0 as *const u8
+        out_component.byte_count = 0
+
+        if walker.byte_count ~= 0 and (walker.path as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        if walker.started == 0 then
+            walker.started = 1
+            if walker.cursor < walker.byte_count and walker.path[walker.cursor] == '/' then
+                return format.STATUS_ACCESS_DENIED
+            end
+        end
+
+        while walker.cursor < walker.byte_count do
+            while walker.cursor < walker.byte_count and walker.path[walker.cursor] == '/' do
+                walker.cursor += 1
+            end
+
+            if walker.cursor >= walker.byte_count then
+                return PATH_WALK_DONE
+            end
+
+            local start: u64 = walker.cursor
+            while walker.cursor < walker.byte_count do
+                local byte_value: u8 = walker.path[walker.cursor]
+                if byte_value == 0 then
+                    return format.STATUS_INVALID
+                end
+                if byte_value == '/' then
+                    break
+                end
+                walker.cursor += 1
+            end
+
+            local length: u64 = walker.cursor - start
+            if length == 2 and walker.path[start] == '.' and walker.path[start + 1] == '.' then
+                return format.STATUS_ACCESS_DENIED
+            end
+            if length == 1 and walker.path[start] == '.' then
+                continue
+            end
+
+            out_component.data = ((walker.path as u64) + start) as *const u8
+            out_component.byte_count = length
+            return PATH_WALK_COMPONENT
+        end
+
+        return PATH_WALK_DONE
+    end
+
+    // =========================================================================
+    // 4. Wire Request Builders (Zero-Copy, Bounds-Checked)
+    // =========================================================================
+
+    export function build_volume_info_request(
+        request_id: u64,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        if (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+        if output_capacity < header_bytes then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        write_request_header(output_buffer, request_id, 0, 0, proto.OPERATION_GET_VOLUME_INFO, 0)
+        return format.STATUS_OK, header_bytes
+    end
+
+    export function build_open_child_request(
+        params: *const OpenChildParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.OpenChildRequest) as u64
+        local budget: u64 = MAX_INLINE_PAYLOAD_BYTES - fixed_bytes
+
+        local request: proto.OpenChildRequest = { ..0 }
+        request.requested_rights = params.requested_rights
+        request.open_flags = params.open_flags
+
+        local name_status, inline_bytes = resolve_name_input(&params.name, budget, 0, &request.name)
+        if name_status ~= format.STATUS_OK then
+            return name_status, 0
+        end
+
+        local total_payload: u64 = fixed_bytes + inline_bytes
+        local total_frame: u64 = header_bytes + total_payload
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local flags: u16 = proto.MESSAGE_FLAG_SLAB_DATA
+        if request.name.slab_id == 0 then
+            flags = proto.MESSAGE_FLAG_INLINE_DATA
+        end
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.parent_object_id,
+            params.transaction_id,
+            proto.OPERATION_OPEN_CHILD,
+            flags
+        )
+        patch_header_payload_and_flags(output_buffer, flags, total_payload as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        if inline_bytes ~= 0 then
+            local name_dst: *u8 = ((output_buffer as u64) + header_bytes + fixed_bytes) as *u8
+            copy_bytes_exact(name_dst, params.name.inline_data, inline_bytes)
+        end
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_create_object_request(
+        params: *const CreateObjectParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        if params.kind < proto.OBJECT_KIND_DIRECTORY or params.kind > proto.OBJECT_KIND_SPECIAL then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.CreateObjectRequest) as u64
+        local budget: u64 = MAX_INLINE_PAYLOAD_BYTES - fixed_bytes
+
+        local request: proto.CreateObjectRequest = { ..0 }
+        request.kind = params.kind
+        request.create_flags = params.create_flags
+        request.requested_rights = params.requested_rights
+
+        local name_status, inline_bytes = resolve_name_input(&params.name, budget, 0, &request.name)
+        if name_status ~= format.STATUS_OK then
+            return name_status, 0
+        end
+
+        local total_payload: u64 = fixed_bytes + inline_bytes
+        local total_frame: u64 = header_bytes + total_payload
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local flags: u16 = proto.MESSAGE_FLAG_SLAB_DATA
+        if request.name.slab_id == 0 then
+            flags = proto.MESSAGE_FLAG_INLINE_DATA
+        end
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.parent_object_id,
+            params.transaction_id,
+            proto.OPERATION_CREATE_OBJECT,
+            flags
+        )
+        patch_header_payload_and_flags(output_buffer, flags, total_payload as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        if inline_bytes ~= 0 then
+            local name_dst: *u8 = ((output_buffer as u64) + header_bytes + fixed_bytes) as *u8
+            copy_bytes_exact(name_dst, params.name.inline_data, inline_bytes)
+        end
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_rename_child_request(
+        params: *const RenameChildParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.RenameChildRequest) as u64
+        local budget: u64 = MAX_INLINE_PAYLOAD_BYTES - fixed_bytes
+
+        local request: proto.RenameChildRequest = { ..0 }
+        request.destination_directory_id = params.destination_directory_id
+        request.rename_flags = params.rename_flags
+        request.reserved = 0
+
+        local src_status, src_inline = resolve_name_input(&params.source_name, budget, 0, &request.source_name)
+        if src_status ~= format.STATUS_OK then
+            return src_status, 0
+        end
+
+        local remaining_budget: u64 = budget - src_inline
+        local dst_status, dst_inline = resolve_name_input(
+            &params.destination_name,
+            remaining_budget,
+            src_inline,
+            &request.destination_name
+        )
+        if dst_status ~= format.STATUS_OK then
+            return dst_status, 0
+        end
+
+        local total_inline: u64 = src_inline + dst_inline
+        local total_payload: u64 = fixed_bytes + total_inline
+        local total_frame: u64 = header_bytes + total_payload
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local flags: u16 = 0
+        if request.source_name.slab_id == 0 or request.destination_name.slab_id == 0 then
+            flags = flags | proto.MESSAGE_FLAG_INLINE_DATA
+        end
+        if request.source_name.slab_id ~= 0 or request.destination_name.slab_id ~= 0 then
+            flags = flags | proto.MESSAGE_FLAG_SLAB_DATA
+        end
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.source_directory_id,
+            params.transaction_id,
+            proto.OPERATION_RENAME_CHILD,
+            flags
+        )
+        patch_header_payload_and_flags(output_buffer, flags, total_payload as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        if src_inline ~= 0 then
+            local src_dst: *u8 = ((output_buffer as u64) + header_bytes + fixed_bytes) as *u8
+            copy_bytes_exact(src_dst, params.source_name.inline_data, src_inline)
+        end
+        if dst_inline ~= 0 then
+            local dst_dst: *u8 = ((output_buffer as u64) + header_bytes + fixed_bytes + src_inline) as *u8
+            copy_bytes_exact(dst_dst, params.destination_name.inline_data, dst_inline)
+        end
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_list_directory_request(
+        params: *const ListDirectoryParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.ListDirectoryRequest) as u64
+        local total_frame: u64 = header_bytes + fixed_bytes
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local request: proto.ListDirectoryRequest = { ..0 }
+        request.cursor.primary = params.cursor.primary
+        request.cursor.secondary = params.cursor.secondary
+        request.output_slab.slab_id = params.output_slab.slab_id
+        request.output_slab.reserved = 0
+        request.output_slab.slab_offset = params.output_slab.slab_offset
+        request.output_slab.byte_count = params.output_slab.byte_count
+
+        local flags: u16 = 0
+        if request.output_slab.slab_id ~= 0 then
+            flags = proto.MESSAGE_FLAG_SLAB_DATA
+        end
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.directory_object_id,
+            params.transaction_id,
+            proto.OPERATION_LIST_DIRECTORY,
+            flags
+        )
+        patch_header_payload_and_flags(output_buffer, flags, fixed_bytes as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_transfer_request(
+        params: *const TransferParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local op: u16 = params.operation
+        local valid_op: bool = (op == proto.OPERATION_READ_BYTES)
+            or (op == proto.OPERATION_WRITE_BYTES)
+            or (op == proto.OPERATION_FLUSH)
+        if not valid_op then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.TransferRequest) as u64
+        local max_inline_write: u64 = MAX_INLINE_PAYLOAD_BYTES - fixed_bytes
+
+        local inline_bytes: u64 = 0
+        local flags: u16 = params.flags & (~(proto.MESSAGE_FLAG_REPLY | proto.MESSAGE_FLAG_INLINE_DATA | proto.MESSAGE_FLAG_SLAB_DATA))
+
+        if params.slab_id ~= 0 then
+            flags = flags | proto.MESSAGE_FLAG_SLAB_DATA
+        elseif op == proto.OPERATION_WRITE_BYTES then
+            if params.byte_count > max_inline_write then
+                return format.STATUS_OUT_OF_RANGE, 0
+            end
+            if params.byte_count ~= 0 and (params.inline_write_data as u64) == 0 then
+                return format.STATUS_INVALID, 0
+            end
+            inline_bytes = params.byte_count
+            flags = flags | proto.MESSAGE_FLAG_INLINE_DATA
+        elseif op == proto.OPERATION_READ_BYTES then
+            flags = flags | proto.MESSAGE_FLAG_INLINE_DATA
+        end
+
+        local total_payload: u64 = fixed_bytes + inline_bytes
+        local total_frame: u64 = header_bytes + total_payload
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local request: proto.TransferRequest = { ..0 }
+        request.request_id = params.request_id
+        request.object_id = params.object_id
+        request.transaction_id = params.transaction_id
+        request.file_offset = params.file_offset
+        request.slab_offset = params.slab_offset
+        request.byte_count = params.byte_count
+        request.slab_id = params.slab_id
+        request.operation = op
+        request.flags = flags
+        request.reserved = 0
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.object_id,
+            params.transaction_id,
+            op,
+            flags
+        )
+        patch_header_payload_and_flags(output_buffer, flags, total_payload as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        if inline_bytes ~= 0 then
+            local data_dst: *u8 = ((output_buffer as u64) + header_bytes + fixed_bytes) as *u8
+            copy_bytes_exact(data_dst, params.inline_write_data, inline_bytes)
+        end
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_clone_range_request(
+        params: *const CloneRangeParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.CloneRangeRequest) as u64
+        local total_frame: u64 = header_bytes + fixed_bytes
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local request: proto.CloneRangeRequest = { ..0 }
+        request.source_object_id = params.source_object_id
+        request.source_file_offset = params.source_file_offset
+        request.target_file_offset = params.target_file_offset
+        request.byte_count = params.byte_count
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.target_object_id,
+            params.transaction_id,
+            proto.OPERATION_CLONE_RANGE,
+            0
+        )
+        patch_header_payload_and_flags(output_buffer, 0, fixed_bytes as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_set_object_info_request(
+        params: *const SetObjectInfoParams,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (params as u64) == 0 or (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        local fixed_bytes: u64 = sizeof(proto.SetObjectInfoRequest) as u64
+        local total_frame: u64 = header_bytes + fixed_bytes
+        if output_capacity < total_frame then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local request: proto.SetObjectInfoRequest = { ..0 }
+        request.field_mask = params.info.field_mask
+        request.modified_nanoseconds = params.info.modified_nanoseconds
+        request.created_nanoseconds = params.info.created_nanoseconds
+        request.subtree_quota_bytes = params.info.subtree_quota_bytes
+        request.key_slot = params.info.key_slot
+        request.flags = params.info.flags
+        request.reserved0 = 0
+        request.reserved1 = 0
+
+        write_request_header(
+            output_buffer,
+            params.request_id,
+            params.object_id,
+            params.transaction_id,
+            proto.OPERATION_SET_OBJECT_INFO,
+            0
+        )
+        patch_header_payload_and_flags(output_buffer, 0, fixed_bytes as u32)
+
+        local payload_dst: *u8 = ((output_buffer as u64) + header_bytes) as *u8
+        copy_bytes_exact(payload_dst, (&request) as *const u8, fixed_bytes)
+
+        return format.STATUS_OK, total_frame
+    end
+
+    export function build_transaction_control_request(
+        request_id: u64,
+        operation: u16,
+        transaction_id: u64,
+        flags: u16,
+        output_buffer: *u8,
+        output_capacity: u64
+    ): (i32, u64)
+        if (output_buffer as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+
+        if operation == proto.OPERATION_TRANSACTION_BEGIN then
+            if transaction_id ~= 0 then
+                return format.STATUS_INVALID, 0
+            end
+        elseif operation == proto.OPERATION_TRANSACTION_COMMIT or operation == proto.OPERATION_TRANSACTION_ABORT then
+            if transaction_id == 0 then
+                return format.STATUS_INVALID, 0
+            end
+        else
+            return format.STATUS_INVALID, 0
+        end
+
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        if output_capacity < header_bytes then
+            return format.STATUS_OUT_OF_RANGE, 0
+        end
+
+        local safe_flags: u16 = flags & (~proto.MESSAGE_FLAG_REPLY)
+        write_request_header(output_buffer, request_id, 0, transaction_id, operation, safe_flags)
+        return format.STATUS_OK, header_bytes
+    end
+
+    // =========================================================================
+    // 5. Wire Reply Parsers (Zero-Copy, Bounds-Checked)
+    // =========================================================================
+
+    export function parse_reply_header(
+        frame: *const u8,
+        frame_bytes: u64,
+        expected_request_id: u64,
+        expected_operation: u16,
+        out_header: *proto.MessageHeader,
+        out_payload: *ByteSpan
+    ): i32
+        local header_bytes: u64 = sizeof(proto.MessageHeader) as u64
+        if (frame as u64) == 0 or (out_header as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        if (out_payload as u64) ~= 0 then
+            out_payload.data = 0 as *const u8
+            out_payload.byte_count = 0
+        end
+
+        if frame_bytes < header_bytes then
+            return format.STATUS_INVALID
+        end
+
+        if not proto.check_protocol_magic(frame) then
+            return format.STATUS_INVALID
+        end
+
+        copy_bytes_exact(out_header as *u8, frame, header_bytes)
+
+        if (out_header.flags & proto.MESSAGE_FLAG_REPLY) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        if expected_request_id ~= 0 and out_header.request_id ~= expected_request_id then
+            return format.STATUS_INVALID
+        end
+
+        if expected_operation ~= 0 and out_header.operation ~= expected_operation then
+            return format.STATUS_INVALID
+        end
+
+        local payload_len: u64 = out_header.payload_bytes as u64
+        if payload_len > frame_bytes - header_bytes then
+            return format.STATUS_INVALID
+        end
+
+        if (out_payload as u64) ~= 0 and payload_len ~= 0 then
+            out_payload.data = ((frame as u64) + header_bytes) as *const u8
+            out_payload.byte_count = payload_len
+        end
+
+        return format.STATUS_OK
+    end
+
+    export function parse_volume_info_reply(
+        frame: *const u8,
+        frame_bytes: u64,
+        expected_request_id: u64,
+        out_volume_info: *proto.VolumeInfo,
+        out_format_name: *ByteSpan
+    ): i32
+        if (out_volume_info as u64) == 0 or (out_format_name as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        out_format_name.data = 0 as *const u8
+        out_format_name.byte_count = 0
+
+        local header: proto.MessageHeader = { ..0 }
+        local payload: ByteSpan = { ..0 }
+        local status: i32 = parse_reply_header(
+            frame,
+            frame_bytes,
+            expected_request_id,
+            proto.OPERATION_GET_VOLUME_INFO,
+            &header,
+            &payload
+        )
+        if status ~= format.STATUS_OK then
+            return status
+        end
+        if header.status ~= format.STATUS_OK then
+            return header.status
+        end
+
+        local info_bytes: u64 = sizeof(proto.VolumeInfo) as u64
+        if payload.byte_count < info_bytes then
+            return format.STATUS_INVALID
+        end
+
+        copy_bytes_exact(out_volume_info as *u8, payload.data, info_bytes)
+
+        if out_volume_info.protocol_version ~= proto.PROTOCOL_VERSION then
+            return format.STATUS_UNSUPPORTED
+        end
+
+        local name_bytes: u64 = out_volume_info.format_name_bytes as u64
+        if name_bytes > payload.byte_count - info_bytes then
+            return format.STATUS_INVALID
+        end
+
+        if name_bytes ~= 0 then
+            out_format_name.data = ((payload.data as u64) + info_bytes) as *const u8
+            out_format_name.byte_count = name_bytes
+        end
+
+        return format.STATUS_OK
+    end
+
+    export function parse_object_info_reply(
+        frame: *const u8,
+        frame_bytes: u64,
+        expected_request_id: u64,
+        out_object_info: *proto.ObjectInfo
+    ): i32
+        if (out_object_info as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        local header: proto.MessageHeader = { ..0 }
+        local payload: ByteSpan = { ..0 }
+        local status: i32 = parse_reply_header(
+            frame,
+            frame_bytes,
+            expected_request_id,
+            0,
+            &header,
+            &payload
+        )
+        if status ~= format.STATUS_OK then
+            return status
+        end
+
+        local op: u16 = header.operation
+        local valid_op: bool = (op == proto.OPERATION_GET_OBJECT_INFO)
+            or (op == proto.OPERATION_OPEN_CHILD)
+            or (op == proto.OPERATION_CREATE_OBJECT)
+        if not valid_op then
+            return format.STATUS_INVALID
+        end
+
+        if header.status ~= format.STATUS_OK then
+            return header.status
+        end
+
+        local info_bytes: u64 = sizeof(proto.ObjectInfo) as u64
+        if payload.byte_count < info_bytes then
+            return format.STATUS_INVALID
+        end
+
+        copy_bytes_exact(out_object_info as *u8, payload.data, info_bytes)
+        return format.STATUS_OK
+    end
+
+    export function parse_transfer_reply(
+        frame: *const u8,
+        frame_bytes: u64,
+        expected_request_id: u64,
+        out_reply: *proto.TransferReply
+    ): i32
+        if (out_reply as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        local header: proto.MessageHeader = { ..0 }
+        local payload: ByteSpan = { ..0 }
+        local status: i32 = parse_reply_header(
+            frame,
+            frame_bytes,
+            expected_request_id,
+            0,
+            &header,
+            &payload
+        )
+        if status ~= format.STATUS_OK then
+            return status
+        end
+
+        local op: u16 = header.operation
+        local valid_op: bool = (op == proto.OPERATION_READ_BYTES)
+            or (op == proto.OPERATION_WRITE_BYTES)
+            or (op == proto.OPERATION_FLUSH)
+        if not valid_op then
+            return format.STATUS_INVALID
+        end
+
+        if header.status ~= format.STATUS_OK then
+            return header.status
+        end
+
+        local reply_bytes: u64 = sizeof(proto.TransferReply) as u64
+        if payload.byte_count < reply_bytes then
+            return format.STATUS_INVALID
+        end
+
+        copy_bytes_exact(out_reply as *u8, payload.data, reply_bytes)
+        if expected_request_id ~= 0 and out_reply.request_id ~= expected_request_id then
+            return format.STATUS_INVALID
+        end
+        return format.STATUS_OK
+    end
+
+    export function init_directory_list_walker(
+        walker: *DirectoryListWalker,
+        buffer: *const u8,
+        byte_count: u64
+    ): i32
+        if (walker as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if byte_count ~= 0 and (buffer as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        walker.buffer = buffer
+        walker.byte_count = byte_count
+        walker.cursor = 0
+        return format.STATUS_OK
+    end
+
+    export function parse_next_list_entry(
+        walker: *DirectoryListWalker,
+        out_entry: *ParsedListEntry
+    ): i32
+        if (walker as u64) == 0 or (out_entry as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        if walker.byte_count ~= 0 and (walker.buffer as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+
+        if walker.cursor == walker.byte_count then
+            return LIST_WALK_DONE
+        end
+
+        local entry_header_bytes: u64 = sizeof(proto.DirectoryListEntry) as u64
+        if walker.cursor > walker.byte_count or walker.byte_count - walker.cursor < entry_header_bytes then
+            return format.STATUS_INVALID
+        end
+
+        local entry_offset: u64 = walker.cursor
+        local entry_src: *const u8 = ((walker.buffer as u64) + entry_offset) as *const u8
+        copy_bytes_exact((&out_entry.entry) as *u8, entry_src, entry_header_bytes)
+
+        local inline_len: u64 = out_entry.entry.inline_name_bytes as u64
+        if inline_len > out_entry.entry.name_bytes then
+            return format.STATUS_INVALID
+        end
+
+        local is_truncated: bool = (out_entry.entry.flags & proto.LIST_ENTRY_FLAG_NAME_TRUNCATED) ~= 0
+        if inline_len < out_entry.entry.name_bytes and not is_truncated then
+            return format.STATUS_INVALID
+        end
+
+        local remaining_after_header: u64 = walker.byte_count - entry_offset - entry_header_bytes
+        local padded_inline_len: u64 = format.align_up_8(inline_len)
+        if padded_inline_len > remaining_after_header then
+            return format.STATUS_INVALID
+        end
+
+        if inline_len ~= 0 then
+            out_entry.inline_name.data = ((walker.buffer as u64) + entry_offset + entry_header_bytes) as *const u8
+            out_entry.inline_name.byte_count = inline_len
+        else
+            out_entry.inline_name.data = 0 as *const u8
+            out_entry.inline_name.byte_count = 0
+        end
+
+        if is_truncated then
+            out_entry.name_truncated = 1
+        else
+            out_entry.name_truncated = 0
+        end
+        out_entry.reserved = 0
+
+        walker.cursor = entry_offset + entry_header_bytes + padded_inline_len
+        return LIST_WALK_ENTRY
+    end
+
+    // =========================================================================
+    // 6. Granularity-Aware Timestamp Comparison Helper
+    // =========================================================================
+
+    export function timestamps_differ_within_granularity(
+        left_nanoseconds: i64,
+        right_nanoseconds: i64,
+        source_volume: *const proto.VolumeInfo,
+        destination_volume: *const proto.VolumeInfo
+    ): bool
+        local left_unknown: bool = left_nanoseconds == proto.TIMESTAMP_UNKNOWN
+        local right_unknown: bool = right_nanoseconds == proto.TIMESTAMP_UNKNOWN
+        if left_unknown and right_unknown then
+            return false
+        end
+        if left_unknown or right_unknown then
+            return true
+        end
+
+        local src_granularity: u64 = 1
+        if (source_volume as u64) ~= 0 and source_volume.timestamp_granularity_nanoseconds ~= 0 then
+            src_granularity = source_volume.timestamp_granularity_nanoseconds
+        end
+
+        local dst_granularity: u64 = 1
+        if (destination_volume as u64) ~= 0 and destination_volume.timestamp_granularity_nanoseconds ~= 0 then
+            dst_granularity = destination_volume.timestamp_granularity_nanoseconds
+        end
+
+        local effective_granularity: u64 = src_granularity
+        if dst_granularity > effective_granularity then
+            effective_granularity = dst_granularity
+        end
+
+        local abs_diff: u64 = 0
+        if left_nanoseconds >= right_nanoseconds then
+            abs_diff = (left_nanoseconds as u64) - (right_nanoseconds as u64)
+        else
+            abs_diff = (right_nanoseconds as u64) - (left_nanoseconds as u64)
+        end
+
+        return abs_diff >= effective_granularity
+    end
+
+end
