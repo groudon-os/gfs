@@ -116,21 +116,27 @@ export const SUBVOLUME_FLAG_READ_ONLY: u32 = 1 << 0
 export const SUBVOLUME_FLAG_SNAPSHOT: u32  = 1 << 1
 export const SUBVOLUME_FLAG_ENCRYPTED: u32 = 1 << 2
 
-// Canonical error codes (matching Groudon L0 errors.asm)
+// Canonical error codes (exact 1:1 match with Groudon L0 src/l0_abi/errors.asm)
 export const STATUS_OK: i32             = 0
-export const STATUS_INVALID: i32        = -1
-export const STATUS_ACCESS_DENIED: i32  = -2
-export const STATUS_NOT_FOUND: i32      = -3
-export const STATUS_EXISTS: i32         = -4
-export const STATUS_NO_MEMORY: i32      = -5
-export const STATUS_QUOTA: i32          = -6
-export const STATUS_TRY_AGAIN: i32      = -7
-export const STATUS_BUSY: i32           = -8
-export const STATUS_CONFLICT: i32       = -9
-export const STATUS_IO_ERROR: i32       = -10
-export const STATUS_UNSUPPORTED: i32    = -11
-export const STATUS_OUT_OF_RANGE: i32   = -18
-export const STATUS_CORRUPT: i32        = -10 // surfaced as ERR_IO at ABI boundary
+export const STATUS_INVALID: i32        = -1  // ERR_INVAL
+export const STATUS_BAD_HANDLE: i32     = -2  // ERR_BAD_HANDLE
+export const STATUS_ACCESS_DENIED: i32  = -3  // ERR_ACCESS
+export const STATUS_NO_MEMORY: i32      = -4  // ERR_OOM
+export const STATUS_QUOTA: i32          = -5  // ERR_QUOTA
+export const STATUS_TRY_AGAIN: i32      = -6  // ERR_AGAIN
+export const STATUS_TIMED_OUT: i32      = -7  // ERR_TIMED_OUT
+export const STATUS_PEER_CLOSED: i32    = -8  // ERR_PEER_CLOSED
+export const STATUS_NOT_FOUND: i32      = -9  // ERR_NOT_FOUND
+export const STATUS_EXISTS: i32         = -10 // ERR_EXISTS
+export const STATUS_BUSY: i32           = -11 // ERR_BUSY
+export const STATUS_CONFLICT: i32       = -12 // ERR_CONFLICT
+export const STATUS_IO_ERROR: i32       = -13 // ERR_IO
+export const STATUS_DEVICE_LOST: i32    = -14 // ERR_DEVICE_LOST
+export const STATUS_CANCELED: i32       = -15 // ERR_CANCELED
+export const STATUS_UNSUPPORTED: i32    = -16 // ERR_UNSUPPORTED
+export const STATUS_FAULT: i32          = -17 // ERR_FAULT
+export const STATUS_OUT_OF_RANGE: i32   = -18 // ERR_RANGE
+export const STATUS_CORRUPT: i32        = -13 // surfaced as ERR_IO at ABI boundary
 
 // ---- Frozen On-Disk Structures (layout=c, verified by const assert) ----
 
