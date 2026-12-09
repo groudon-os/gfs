@@ -11,11 +11,12 @@ import argparse
 from dataclasses import dataclass, field
 import os
 import secrets
+import stat
 import struct
 import sys
 import time
 import uuid
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 
 # ============================================================================
@@ -1078,6 +1079,99 @@ class VolumeCorruptError(RuntimeError):
     """Raised when on-disk Merkle integrity or structural invariants fail."""
 
 
+# ============================================================================
+# 6a. Pure-Python Standard LZ4 Block Decompressor (Zero Dependencies)
+# ============================================================================
+
+def lz4_decompress_block(
+    data: bytes | bytearray | memoryview,
+    max_output_bytes: Optional[int] = None,
+) -> bytes:
+    """Decompress a standard raw LZ4 block (matching std/compress/lz4.asm).
+
+    Strictly validates all length extensions, literal slices, 16-bit LE match offsets,
+    overlapping RLE copies, and output size bounds, raising VolumeCorruptError on
+    any truncated or malformed stream.
+    """
+    if max_output_bytes is not None and max_output_bytes < 0:
+        raise ValueError(f"max_output_bytes must be non-negative, got {max_output_bytes}")
+    view = memoryview(data).cast("B")
+    src_len = len(view)
+    if src_len == 0:
+        return b""
+
+    out = bytearray()
+    ip = 0
+    while ip < src_len:
+        token = view[ip]
+        ip += 1
+
+        # 1. Decode literal length: high nibble + 255-byte extension loop
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if ip >= src_len:
+                    raise VolumeCorruptError("Truncated LZ4 literal length extension")
+                ext = view[ip]
+                ip += 1
+                lit_len += ext
+                if ext != 255:
+                    break
+
+        # 2. Copy literal bytes with strict input/output bounds checking
+        if ip + lit_len > src_len:
+            raise VolumeCorruptError("Truncated LZ4 literal payload")
+        if max_output_bytes is not None and len(out) + lit_len > max_output_bytes:
+            raise VolumeCorruptError("LZ4 literal copy exceeds expected output size")
+        if lit_len > 0:
+            out.extend(view[ip : ip + lit_len])
+            ip += lit_len
+
+        # 3. End of block: final sequence has literals only and no match offset
+        if ip == src_len:
+            break
+
+        # 4. Read 16-bit little-endian match offset (1..len(out))
+        if ip + 2 > src_len:
+            raise VolumeCorruptError("Truncated LZ4 match offset")
+        offset = view[ip] | (view[ip + 1] << 8)
+        ip += 2
+        if offset == 0:
+            raise VolumeCorruptError("Invalid LZ4 match offset 0")
+        if offset > len(out):
+            raise VolumeCorruptError(
+                f"LZ4 match offset {offset} exceeds decompressed output length {len(out)}"
+            )
+
+        # 5. Decode match length: low nibble + 255-byte extension loop + 4
+        match_len = token & 0x0F
+        if match_len == 15:
+            while True:
+                if ip >= src_len:
+                    raise VolumeCorruptError("Truncated LZ4 match length extension")
+                ext = view[ip]
+                ip += 1
+                match_len += ext
+                if ext != 255:
+                    break
+        match_len += 4
+
+        # 6. Copy match bytes with strict output bounds checking
+        if max_output_bytes is not None and len(out) + match_len > max_output_bytes:
+            raise VolumeCorruptError("LZ4 match copy exceeds expected output size")
+
+        match_pos = len(out) - offset
+        if offset >= match_len:
+            out.extend(out[match_pos : match_pos + match_len])
+        else:
+            # Overlapping RLE / short-period match: copy strictly byte-by-byte
+            for _ in range(match_len):
+                out.append(out[match_pos])
+                match_pos += 1
+
+    return bytes(out)
+
+
 class ImageWriter:
     """Two-ended block allocator writing metadata pages upward from R and extents downward from N-1.
 
@@ -1087,14 +1181,20 @@ class ImageWriter:
     - Exactly one contiguous free extent [meta_cursor .. data_cursor) remains in the middle.
     """
 
-    def __init__(self, image_path: str, total_blocks: int, block_bytes: int, metadata_page_bytes: int) -> None:
+    def __init__(
+        self,
+        image_path: Union[str, os.PathLike[str]],
+        total_blocks: int,
+        block_bytes: int,
+        metadata_page_bytes: int,
+    ) -> None:
         if not is_power_of_two(block_bytes) or block_bytes < 4096:
             raise ValueError(f"block_bytes must be a power of two >= 4096, got {block_bytes}")
         if not is_power_of_two(metadata_page_bytes) or metadata_page_bytes < block_bytes:
             raise ValueError(
                 f"metadata_page_bytes must be a power of two >= block_bytes ({block_bytes}), got {metadata_page_bytes}"
             )
-        self.image_path = image_path
+        self.image_path = os.fspath(image_path)
         self.total_blocks = total_blocks
         self.block_bytes = block_bytes
         self.metadata_page_bytes = metadata_page_bytes
@@ -1106,7 +1206,7 @@ class ImageWriter:
             )
         self.meta_cursor = self.prefix_blocks
         self.data_cursor = total_blocks - 1  # Block total_blocks - 1 reserved for backup superblock
-        self._file = open(image_path, "wb+")
+        self._file = open(self.image_path, "wb+")
         self._file.truncate(total_blocks * block_bytes)
 
     def close(self) -> None:
@@ -1131,29 +1231,47 @@ class ImageWriter:
         self.meta_cursor += self.page_blocks
         return address
 
-    def write_data_extent(self, payload: bytes, generation: int, flags: int = 0) -> Tuple[BlockPointer, int]:
-        """Allocate and write an uncompressed checksummed extent, returning (BlockPointer, block_count)."""
-        byte_len = len(payload)
-        block_count = bytes_to_blocks(byte_len, self.block_bytes)
+    def write_data_extent(
+        self,
+        payload: bytes,
+        generation: int,
+        flags: int = 0,
+        *,
+        compression_kind: int = COMPRESSION_NONE,
+        logical_bytes: Optional[int] = None,
+    ) -> Tuple[BlockPointer, int]:
+        """Allocate and write a checksummed data extent, returning (BlockPointer, block_count)."""
+        stored_len = len(payload)
+        block_count = bytes_to_blocks(stored_len, self.block_bytes)
         if block_count == 0:
             return ZERO_BLOCK_POINTER, 0
+        if compression_kind == COMPRESSION_NONE:
+            if logical_bytes is not None and logical_bytes != stored_len:
+                raise ValueError(
+                    f"Uncompressed extent logical_bytes ({logical_bytes}) != payload length ({stored_len})"
+                )
+            resolved_logical_bytes = stored_len
+        else:
+            if logical_bytes is None or logical_bytes <= 0:
+                raise ValueError("Compressed extent requires positive logical_bytes")
+            resolved_logical_bytes = logical_bytes
         if self.data_cursor - block_count < self.meta_cursor:
             raise OutOfSpaceError("Insufficient volume space for data extent")
         self.data_cursor -= block_count
         address = self.data_cursor
         padded_bytes = block_count * self.block_bytes
         self.write_at_block(address, payload)
-        if padded_bytes > byte_len:
-            self._file.write(b"\x00" * (padded_bytes - byte_len))
+        if padded_bytes > stored_len:
+            self._file.write(b"\x00" * (padded_bytes - stored_len))
         pointer = BlockPointer(
             block_address=address,
             birth_generation=generation,
-            logical_bytes=byte_len,
-            stored_bytes=byte_len,
+            logical_bytes=resolved_logical_bytes,
+            stored_bytes=stored_len,
             key_slot=0,
             flags=flags,
             checksum_kind=CHECKSUM_BLAKE3_256,
-            compression_kind=COMPRESSION_NONE,
+            compression_kind=compression_kind,
             reserved=0,
             digest=blake3_hash(payload),
         )
@@ -1322,6 +1440,7 @@ class _PendingObject:
     kind: int
     created_nanoseconds: int
     modified_nanoseconds: int
+    flags: int = 0
     inline_or_data: Optional[bytes] = None
     source_host_path: Optional[str] = None
     size_bytes: int = 0
@@ -1386,6 +1505,7 @@ class VolumeBuilder:
         parent_object_id: int,
         name: bytes,
         *,
+        flags: int = 0,
         created_nanoseconds: Optional[int] = None,
         modified_nanoseconds: Optional[int] = None,
     ) -> int:
@@ -1406,6 +1526,7 @@ class VolumeBuilder:
             kind=OBJECT_KIND_DIRECTORY,
             created_nanoseconds=created,
             modified_nanoseconds=modified,
+            flags=flags,
         )
         parent.children[name] = object_id
         return object_id
@@ -1418,6 +1539,7 @@ class VolumeBuilder:
         *,
         source_host_path: Optional[str] = None,
         size_bytes: Optional[int] = None,
+        flags: int = 0,
         created_nanoseconds: Optional[int] = None,
         modified_nanoseconds: Optional[int] = None,
     ) -> int:
@@ -1440,34 +1562,156 @@ class VolumeBuilder:
                 kind=OBJECT_KIND_FILE,
                 created_nanoseconds=created,
                 modified_nanoseconds=modified,
+                flags=flags,
                 inline_or_data=None,
                 source_host_path=source_host_path,
                 size_bytes=actual_size,
             )
         else:
+            raw_bytes = bytes(data)
             self.objects[object_id] = _PendingObject(
                 object_id=object_id,
                 parent_object_id=parent_object_id,
                 kind=OBJECT_KIND_FILE,
                 created_nanoseconds=created,
                 modified_nanoseconds=modified,
-                inline_or_data=data,
+                flags=flags,
+                inline_or_data=raw_bytes,
                 source_host_path=None,
-                size_bytes=len(data),
+                size_bytes=len(raw_bytes),
             )
         parent.children[name] = object_id
         return object_id
 
-    def pack_host_directory(self, source_dir: str) -> None:
+    def resolve_path(self, path: str) -> int:
+        """Resolve a staged volume path to its object_id."""
+        segments = split_volume_path(path)
+        current_id = ROOT_DIRECTORY_ID
+        for segment in segments:
+            current_obj = self.objects[current_id]
+            if current_obj.kind != OBJECT_KIND_DIRECTORY:
+                raise NotADirectoryError(f"Path component is not a directory in {path!r}")
+            child_id = current_obj.children.get(segment)
+            if child_id is None:
+                raise FileNotFoundError(f"Staged volume path not found: {path!r}")
+            current_id = child_id
+        return current_id
+
+    def _ensure_directory_segments(
+        self,
+        segments: Sequence[bytes],
+        *,
+        created_nanoseconds: Optional[int] = None,
+        modified_nanoseconds: Optional[int] = None,
+    ) -> int:
+        current_id = ROOT_DIRECTORY_ID
+        for segment in segments:
+            current_obj = self.objects[current_id]
+            existing_id = current_obj.children.get(segment)
+            if existing_id is not None:
+                existing_obj = self.objects[existing_id]
+                if existing_obj.kind != OBJECT_KIND_DIRECTORY:
+                    raise ValueError(
+                        f"Cannot create directory {segment.decode('utf-8')!r}: collides with existing file"
+                    )
+                current_id = existing_id
+            else:
+                current_id = self.create_directory(
+                    current_id,
+                    segment,
+                    created_nanoseconds=created_nanoseconds,
+                    modified_nanoseconds=modified_nanoseconds,
+                )
+        return current_id
+
+    def ensure_directory(
+        self,
+        path: str,
+        *,
+        flags: int = 0,
+        created_nanoseconds: Optional[int] = None,
+        modified_nanoseconds: Optional[int] = None,
+    ) -> int:
+        """Create a directory path (and any missing parents) idempotently, returning its object_id."""
+        segments = split_volume_path(path)
+        if not segments:
+            raise ValueError(f"Directory path must not be empty or root: {path!r}")
+        dir_id = self._ensure_directory_segments(
+            segments,
+            created_nanoseconds=created_nanoseconds,
+            modified_nanoseconds=modified_nanoseconds,
+        )
+        if flags:
+            self.objects[dir_id].flags |= flags
+        return dir_id
+
+    def seed_file(
+        self,
+        volume_path: str,
+        data: Optional[Union[bytes, bytearray]] = None,
+        *,
+        source_host_path: Optional[Union[str, os.PathLike[str]]] = None,
+        flags: int = 0,
+        immutable: bool = False,
+        created_nanoseconds: Optional[int] = None,
+        modified_nanoseconds: Optional[int] = None,
+    ) -> int:
+        """Stage a file at volume_path (auto-creating missing parent directories)."""
+        segments = split_volume_path(volume_path)
+        if not segments:
+            raise ValueError(f"Invalid volume file path: {volume_path!r}")
+        if source_host_path is not None and data is not None:
+            raise ValueError("Provide either data or source_host_path, not both")
+
+        parent_id = self._ensure_directory_segments(segments[:-1])
+        obj_flags = flags | (OBJECT_FLAG_IMMUTABLE if immutable else 0)
+        if source_host_path is not None:
+            host_path = os.fspath(source_host_path)
+            host_stat = os.stat(host_path)
+            if not stat.S_ISREG(host_stat.st_mode):
+                raise ValueError(f"Seed source is not a regular file: {host_path}")
+            created = host_stat.st_mtime_ns if created_nanoseconds is None else created_nanoseconds
+            modified = host_stat.st_mtime_ns if modified_nanoseconds is None else modified_nanoseconds
+            return self.create_file(
+                parent_id,
+                segments[-1],
+                source_host_path=host_path,
+                size_bytes=host_stat.st_size,
+                flags=obj_flags,
+                created_nanoseconds=created,
+                modified_nanoseconds=modified,
+            )
+
+        payload = b"" if data is None else bytes(data)
+        return self.create_file(
+            parent_id,
+            segments[-1],
+            payload,
+            flags=obj_flags,
+            created_nanoseconds=created_nanoseconds,
+            modified_nanoseconds=modified_nanoseconds,
+        )
+
+    def set_immutable(self, path: str, *, require_directory: bool = False) -> int:
+        """Mark a staged file or directory at path with OBJECT_FLAG_IMMUTABLE."""
+        object_id = self.resolve_path(path)
+        obj = self.objects[object_id]
+        if require_directory and obj.kind != OBJECT_KIND_DIRECTORY:
+            raise NotADirectoryError(f"Immutable directory path is not a directory: {path!r}")
+        obj.flags |= OBJECT_FLAG_IMMUTABLE
+        return object_id
+
+    def pack_host_directory(self, source_dir: Union[str, os.PathLike[str]]) -> None:
         """Iteratively stage all regular files and subdirectories from source_dir into root."""
-        if not os.path.isdir(source_dir):
-            raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
-        root_stat = os.stat(source_dir)
+        source_dir_str = os.fspath(source_dir)
+        if not os.path.isdir(source_dir_str):
+            raise FileNotFoundError(f"Source directory does not exist: {source_dir_str}")
+        root_stat = os.stat(source_dir_str)
         root_obj = self.objects[ROOT_DIRECTORY_ID]
         root_obj.created_nanoseconds = root_stat.st_mtime_ns
         root_obj.modified_nanoseconds = root_stat.st_mtime_ns
 
-        stack: List[Tuple[str, int]] = [(source_dir, ROOT_DIRECTORY_ID)]
+        stack: List[Tuple[str, int]] = [(source_dir_str, ROOT_DIRECTORY_ID)]
         while stack:
             current_path, current_dir_id = stack.pop()
             with os.scandir(current_path) as iterator:
@@ -1544,7 +1788,11 @@ class VolumeBuilder:
             total_blocks += page_blocks - (total_blocks % page_blocks)
         return total_blocks * self.block_bytes
 
-    def write_image(self, image_path: str, size_bytes: Optional[int] = None) -> Superblock:
+    def write_image(
+        self,
+        image_path: Union[str, os.PathLike[str]],
+        size_bytes: Optional[int] = None,
+    ) -> Superblock:
         """Write the complete GFS v1 volume image to disk and return the committed primary Superblock."""
         if size_bytes is None:
             size_bytes = self.estimate_minimum_bytes()
@@ -1565,11 +1813,11 @@ class VolumeBuilder:
             for object_id, obj in self.objects.items():
                 if obj.kind != OBJECT_KIND_FILE:
                     allocated_bytes_by_object[object_id] = 0
-                    object_flags_by_object[object_id] = 0
+                    object_flags_by_object[object_id] = obj.flags
                     continue
 
                 if obj.size_bytes <= self.inline_limit:
-                    object_flags_by_object[object_id] = OBJECT_FLAG_INLINE_DATA
+                    object_flags_by_object[object_id] = obj.flags | OBJECT_FLAG_INLINE_DATA
                     allocated_bytes_by_object[object_id] = obj.size_bytes
                     if obj.size_bytes > 0:
                         if obj.source_host_path is not None:
@@ -1580,7 +1828,7 @@ class VolumeBuilder:
                         assert len(payload) == obj.size_bytes
                         records.append((TreeKey(object_id, RECORD_INLINE_DATA, 0, 0), payload))
                 else:
-                    object_flags_by_object[object_id] = 0
+                    object_flags_by_object[object_id] = obj.flags & ~OBJECT_FLAG_INLINE_DATA
                     file_allocated_bytes = 0
                     file_offset = 0
                     if obj.source_host_path is not None:
@@ -1862,6 +2110,70 @@ class VolumeBuilder:
             return Superblock.unpack(primary_raw)
 
 
+def _stage_seed_entries(
+    builder: VolumeBuilder,
+    entries: Sequence[Tuple[str, Union[bytes, bytearray, str, os.PathLike[str]]]],
+    *,
+    immutable: bool,
+) -> None:
+    for volume_path, payload_or_path in entries:
+        if isinstance(payload_or_path, (bytes, bytearray)):
+            builder.seed_file(volume_path, data=payload_or_path, immutable=immutable)
+        else:
+            builder.seed_file(volume_path, source_host_path=payload_or_path, immutable=immutable)
+
+
+def build_gfs_image(
+    image_path: Union[str, os.PathLike[str]],
+    *,
+    size_bytes: Optional[int] = None,
+    total_blocks: Optional[int] = None,
+    block_bytes: int = DEFAULT_BLOCK_BYTES,
+    metadata_page_bytes: int = DEFAULT_METADATA_PAGE_BYTES,
+    label: Optional[str] = None,
+    source_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    mkdir_paths: Sequence[str] = (),
+    seeds: Sequence[Tuple[str, Union[bytes, bytearray, str, os.PathLike[str]]]] = (),
+    readonly_seeds: Sequence[Tuple[str, Union[bytes, bytearray, str, os.PathLike[str]]]] = (),
+    immutable_paths: Iterable[str] = (),
+    immutable_dirs: Iterable[str] = (),
+) -> Superblock:
+    """Build and write a complete GFS v1 disk image from host directories, directories, and seeded files."""
+    if total_blocks is not None:
+        if total_blocks <= 0:
+            raise ValueError(f"total_blocks must be positive, got {total_blocks}")
+        blocks_size_bytes = total_blocks * block_bytes
+        if size_bytes is not None and size_bytes != blocks_size_bytes:
+            raise ValueError(
+                f"Conflicting size_bytes ({size_bytes}) and total_blocks ({total_blocks} * {block_bytes})"
+            )
+        resolved_size_bytes: Optional[int] = blocks_size_bytes
+    else:
+        resolved_size_bytes = size_bytes
+
+    builder = VolumeBuilder(
+        block_bytes=block_bytes,
+        metadata_page_bytes=metadata_page_bytes,
+        label=label,
+    )
+    if source_dir is not None:
+        builder.pack_host_directory(source_dir)
+    for rel_dir in mkdir_paths:
+        builder.ensure_directory(rel_dir)
+    _stage_seed_entries(builder, seeds, immutable=False)
+    _stage_seed_entries(builder, readonly_seeds, immutable=True)
+    for rel_path in immutable_paths:
+        builder.set_immutable(rel_path)
+    for rel_dir in immutable_dirs:
+        builder.set_immutable(rel_dir, require_directory=True)
+
+    output_path = os.fspath(image_path)
+    parent_dir = os.path.dirname(output_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    return builder.write_image(output_path, size_bytes=resolved_size_bytes)
+
+
 # ============================================================================
 # 8. Volume Reader, Superblock Discovery & B+Tree Navigation
 # ============================================================================
@@ -1978,9 +2290,9 @@ def discover_superblocks(image_file, volume_bytes: int) -> DiscoveryResult:
 class VolumeReader:
     """Verified read-only GFS v1 volume reader with iterative B+Tree & path navigation."""
 
-    def __init__(self, image_path: str) -> None:
-        self.image_path = image_path
-        self._file = open(image_path, "rb")
+    def __init__(self, image_path: Union[str, os.PathLike[str]]) -> None:
+        self.image_path = os.fspath(image_path)
+        self._file = open(self.image_path, "rb")
         self._verified_page_cache: Dict[Tuple[int, int, bytes], Tuple[TreePageHeader, bytes]] = {}
         try:
             self.volume_bytes = os.fstat(self._file.fileno()).st_size
@@ -2019,21 +2331,36 @@ class VolumeReader:
         return data
 
     def verify_and_read_pointer(self, pointer: BlockPointer, *, is_metadata: bool = False) -> bytes:
-        """Read and verify the Merkle digest of any BlockPointer extent/page."""
+        """Read, verify Merkle digest, and decompress (if LZ4) any BlockPointer extent/page."""
         if pointer.is_empty():
             return b""
         if pointer.flags & POINTER_FLAG_ENCRYPTED:
             raise VolumeCorruptError("Encrypted extents are not supported without a key")
-        if pointer.compression_kind != COMPRESSION_NONE:
-            raise VolumeCorruptError(f"Unsupported compression_kind {pointer.compression_kind}")
+        if pointer.stored_bytes == 0 or pointer.logical_bytes == 0:
+            raise VolumeCorruptError(
+                f"Non-empty pointer at block {pointer.block_address} has zero length "
+                f"(logical={pointer.logical_bytes}, stored={pointer.stored_bytes})"
+            )
         if is_metadata:
             if not (pointer.flags & POINTER_FLAG_METADATA):
                 raise VolumeCorruptError(f"Metadata pointer at block {pointer.block_address} missing METADATA flag")
+            if pointer.compression_kind != COMPRESSION_NONE:
+                raise VolumeCorruptError(
+                    f"Metadata pointer at block {pointer.block_address} has unsupported compression_kind "
+                    f"{pointer.compression_kind}"
+                )
             if pointer.stored_bytes != self.metadata_page_bytes or pointer.logical_bytes != self.metadata_page_bytes:
                 raise VolumeCorruptError(
                     f"Metadata pointer size mismatch at block {pointer.block_address}: "
                     f"logical={pointer.logical_bytes}, stored={pointer.stored_bytes}"
                 )
+        if pointer.compression_kind not in (COMPRESSION_NONE, COMPRESSION_LZ4):
+            raise VolumeCorruptError(f"Unsupported compression_kind {pointer.compression_kind}")
+        if pointer.compression_kind == COMPRESSION_NONE and pointer.stored_bytes != pointer.logical_bytes:
+            raise VolumeCorruptError(
+                f"Uncompressed pointer size mismatch at block {pointer.block_address}: "
+                f"logical={pointer.logical_bytes}, stored={pointer.stored_bytes}"
+            )
         block_count = bytes_to_blocks(pointer.stored_bytes, self.block_bytes)
         raw = self.read_blocks(pointer.block_address, block_count)
         payload = raw[: pointer.stored_bytes]
@@ -2046,6 +2373,14 @@ class VolumeReader:
                 )
         elif pointer.checksum_kind != CHECKSUM_NONE:
             raise VolumeCorruptError(f"Unsupported checksum_kind {pointer.checksum_kind}")
+        if pointer.compression_kind == COMPRESSION_LZ4:
+            decompressed = lz4_decompress_block(payload, max_output_bytes=pointer.logical_bytes)
+            if len(decompressed) != pointer.logical_bytes:
+                raise VolumeCorruptError(
+                    f"LZ4 decompressed length mismatch at block {pointer.block_address}: "
+                    f"got {len(decompressed)} B, expected {pointer.logical_bytes} B"
+                )
+            return decompressed
         return payload
 
     def read_verified_tree_page(
@@ -2403,6 +2738,7 @@ class VerificationReport:
     errors: List[str]
     superblock: Optional[Superblock] = None
     active_source: str = ""
+    generation: int = 0
     total_blocks: int = 0
     reserved_blocks: int = 0
     allocated_blocks: int = 0
@@ -2411,6 +2747,33 @@ class VerificationReport:
     tree_pages: Dict[str, int] = field(default_factory=dict)
     verified_extents: int = 0
     verified_objects: int = 0
+
+    @property
+    def object_count(self) -> int:
+        return self.verified_objects
+
+    @property
+    def extent_count(self) -> int:
+        return self.verified_extents
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "ok": self.ok,
+            "errors": list(self.errors),
+            "active_source": self.active_source,
+            "generation": self.generation,
+            "total_blocks": self.total_blocks,
+            "reserved_blocks": self.reserved_blocks,
+            "allocated_blocks": self.allocated_blocks,
+            "free_blocks": self.free_blocks,
+            "object_count": self.verified_objects,
+            "extent_count": self.verified_extents,
+            "tree_heights": dict(self.tree_heights),
+            "tree_pages": dict(self.tree_pages),
+        }
+
+
+VerificationSummary = VerificationReport
 
 
 def _merge_and_check_ranges(
@@ -2589,7 +2952,7 @@ def _audit_btree(
     )
 
 
-def verify_volume(image_path: str) -> VerificationReport:
+def verify_volume(image_path: Union[str, os.PathLike[str]]) -> VerificationSummary:
     """Perform a full Merkle scrub and invariant audit of a GFS v1 volume image."""
     errors: List[str] = []
     try:
@@ -3034,6 +3397,7 @@ def verify_volume(image_path: str) -> VerificationReport:
             errors=errors,
             superblock=sb,
             active_source=disc.active_source,
+            generation=sb.generation,
             total_blocks=sb.total_blocks,
             reserved_blocks=reserved_count,
             allocated_blocks=allocated_dynamic,
@@ -3045,7 +3409,7 @@ def verify_volume(image_path: str) -> VerificationReport:
         )
 
 
-def format_inspection_report(image_path: str) -> str:
+def format_inspection_report(image_path: Union[str, os.PathLike[str]]) -> str:
     """Return a plain-English human-readable summary of a GFS v1 volume."""
     with VolumeReader(image_path) as reader:
         sb = reader.superblock
@@ -3137,20 +3501,48 @@ def _cmd_format(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_seed_specs(specs: Sequence[str]) -> List[Tuple[str, str]]:
+    parsed: List[Tuple[str, str]] = []
+    for spec in specs:
+        if "=" not in spec:
+            raise ValueError(f"Invalid seed specification (expected DST=SRC): {spec!r}")
+        dst, src = spec.split("=", 1)
+        if not dst.strip() or not src.strip():
+            raise ValueError(f"Invalid seed specification (empty DST or SRC): {spec!r}")
+        parsed.append((dst, src))
+    return parsed
+
+
 def _cmd_pack(args: argparse.Namespace) -> int:
+    if args.source_dir is None and not (args.mkdir or args.seed or args.seed_ro):
+        raise ValueError("pack requires a source_dir or at least one of --mkdir, --seed, or --seed-ro")
     size_bytes = parse_byte_size(args.size) if args.size is not None else None
-    builder = VolumeBuilder(
+    seeds = _parse_seed_specs(args.seed)
+    readonly_seeds = _parse_seed_specs(args.seed_ro)
+    sb = build_gfs_image(
+        args.image,
+        size_bytes=size_bytes,
         block_bytes=args.block_bytes,
         metadata_page_bytes=args.page_bytes,
         label=args.label,
+        source_dir=args.source_dir,
+        mkdir_paths=args.mkdir,
+        seeds=seeds,
+        readonly_seeds=readonly_seeds,
+        immutable_paths=args.immutable,
     )
-    builder.pack_host_directory(args.source_dir)
-    sb = builder.write_image(args.image, size_bytes=size_bytes)
-    print(
-        f"Packed '{args.source_dir}' into GFS v1 image '{args.image}': "
-        f"{len(builder.objects)} objects, {format_human_bytes(sb.total_blocks * sb.block_bytes)} "
-        f"(free={sb.free_blocks} blocks)"
-    )
+    if args.source_dir is not None:
+        print(
+            f"Packed '{args.source_dir}' into GFS v1 image '{args.image}': "
+            f"{format_human_bytes(sb.total_blocks * sb.block_bytes)} "
+            f"(free={sb.free_blocks} blocks)"
+        )
+    else:
+        print(
+            f"Created seeded GFS v1 image '{args.image}': "
+            f"{format_human_bytes(sb.total_blocks * sb.block_bytes)} "
+            f"(free={sb.free_blocks} blocks)"
+        )
     return 0
 
 
@@ -3264,15 +3656,55 @@ def build_argument_parser() -> argparse.ArgumentParser:
     p_format.add_argument("--label", default=None, help="Optional UTF-8 volume label")
     p_format.set_defaults(handler=_cmd_format)
 
-    p_pack = subparsers.add_parser("pack", help="Pack a host directory tree into a new GFS v1 image.")
+    p_pack = subparsers.add_parser(
+        "pack",
+        help="Pack a host directory tree and/or seeded files/directories into a new GFS v1 image.",
+    )
     p_pack.add_argument("image", help="Output image file path")
-    p_pack.add_argument("source_dir", help="Host source directory to pack")
+    p_pack.add_argument("source_dir", nargs="?", default=None, help="Optional host source directory to pack")
     p_pack.add_argument("--size", default=None, help="Optional explicit total volume size (auto-sized if omitted)")
     p_pack.add_argument("--block-bytes", type=int, default=DEFAULT_BLOCK_BYTES, help="Block size (power of two >= 4096)")
     p_pack.add_argument(
         "--page-bytes", type=int, default=DEFAULT_METADATA_PAGE_BYTES, help="Metadata page size (power of two >= block-bytes)"
     )
     p_pack.add_argument("--label", default=None, help="Optional UTF-8 volume label")
+    p_pack.add_argument(
+        "--immutable",
+        "--ro-dir",
+        dest="immutable",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="RELPATH",
+        help="Mark one or more volume files or directories immutable (OBJECT_FLAG_IMMUTABLE); repeatable",
+    )
+    p_pack.add_argument(
+        "--mkdir",
+        dest="mkdir",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="RELPATH",
+        help="Create one or more directories (and missing parents) inside the volume; repeatable",
+    )
+    p_pack.add_argument(
+        "--seed",
+        dest="seed",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="DST=SRC",
+        help="Copy host file SRC to volume path DST (auto-creating parent directories); repeatable",
+    )
+    p_pack.add_argument(
+        "--seed-ro",
+        dest="seed_ro",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="DST=SRC",
+        help="Copy host file SRC to volume path DST and mark it immutable (OBJECT_FLAG_IMMUTABLE); repeatable",
+    )
     p_pack.set_defaults(handler=_cmd_pack)
 
     p_unpack = subparsers.add_parser("unpack", help="Unpack a GFS v1 image into a host directory.")

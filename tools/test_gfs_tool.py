@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from pathlib import Path
 import struct
 import subprocess
 import sys
@@ -547,6 +548,557 @@ class TestGfsGeometriesAndOperations(unittest.TestCase):
         with self.assertRaises(gfs.VolumeCorruptError):
             gfs.VolumeReader(img_bad_both)
         self.assertFalse(gfs.verify_volume(img_bad_both).ok)
+
+
+def _encode_lz4_length_ext(length: int) -> bytes:
+    """Encode an LZ4 >= 15 extension byte sequence (length is the amount above 15)."""
+    out = bytearray()
+    rem = length
+    while rem >= 255:
+        out.append(255)
+        rem -= 255
+    out.append(rem)
+    return bytes(out)
+
+
+def _write_single_lz4_file_volume(
+    image_path: str,
+    compressed_payload: bytes,
+    logical_bytes: int,
+    *,
+    file_name: bytes = b"lz4_sample.bin",
+    total_blocks: int = 256,
+) -> int:
+    """Write a complete GFS v1 image containing one LZ4-compressed extent file, returning the extent block address."""
+    block_bytes = 4096
+    page_bytes = 16384
+    generation = 1
+    salt = 0x1234_5678_9ABC_DEF0
+    now_ns = 1_700_000_000_000_000_000
+    file_id = 2
+
+    with gfs.ImageWriter(image_path, total_blocks, block_bytes, page_bytes) as writer:
+        ptr, ext_blocks = writer.write_data_extent(
+            compressed_payload,
+            generation,
+            compression_kind=gfs.COMPRESSION_LZ4,
+            logical_bytes=logical_bytes,
+        )
+        phys_bytes = ext_blocks * block_bytes
+
+        root_obj = gfs.ObjectRecord(
+            parent_object_id=gfs.ROOT_DIRECTORY_ID,
+            size_bytes=0,
+            allocated_bytes=0,
+            created_nanoseconds=now_ns,
+            modified_nanoseconds=now_ns,
+            created_generation=generation,
+            modified_generation=generation,
+            key_slot=0,
+            content_version=1,
+            attribute_count=0,
+            kind=gfs.OBJECT_KIND_DIRECTORY,
+            flags=0,
+        )
+        root_stats = gfs.DirectoryStatistics(
+            direct_child_count=1,
+            descendant_files=1,
+            descendant_directories=0,
+            logical_bytes=logical_bytes,
+            physical_bytes=phys_bytes,
+            subtree_quota_bytes=0,
+            latest_modified_nanoseconds=now_ns,
+        )
+        file_obj = gfs.ObjectRecord(
+            parent_object_id=gfs.ROOT_DIRECTORY_ID,
+            size_bytes=logical_bytes,
+            allocated_bytes=phys_bytes,
+            created_nanoseconds=now_ns,
+            modified_nanoseconds=now_ns,
+            created_generation=generation,
+            modified_generation=generation,
+            key_slot=0,
+            content_version=1,
+            attribute_count=0,
+            kind=gfs.OBJECT_KIND_FILE,
+            flags=gfs.OBJECT_FLAG_COMPRESS_LZ4,
+        )
+        entry_hdr = gfs.DirectoryEntryRecord(
+            child_object_id=file_id,
+            name_bytes=len(file_name),
+            child_kind=gfs.OBJECT_KIND_FILE,
+            flags=0,
+        )
+        ext_rec = gfs.ExtentRecord(
+            pointer=ptr,
+            slice_offset_bytes=0,
+            slice_length_bytes=logical_bytes,
+            reference_generation=generation,
+        )
+        name_hash = gfs.compute_key_hash(salt, file_name)
+        records = [
+            (gfs.TreeKey(gfs.ROOT_DIRECTORY_ID, gfs.RECORD_OBJECT, 0, 0), gfs.DirectoryRecord(root_obj, root_stats).pack()),
+            (gfs.TreeKey(gfs.ROOT_DIRECTORY_ID, gfs.RECORD_DIRECTORY_ENTRY, name_hash, 0), entry_hdr.pack() + file_name),
+            (gfs.TreeKey(file_id, gfs.RECORD_OBJECT, 0, 0), file_obj.pack()),
+            (gfs.TreeKey(file_id, gfs.RECORD_EXTENT, 0, 0), ext_rec.pack()),
+        ]
+        root_tree_ptr, root_tree_blocks = writer.build_btree(gfs.ROOT_SUBVOLUME_ID, generation, records)
+
+        subvol = gfs.SubvolumeRecord(
+            subvolume_id=gfs.ROOT_SUBVOLUME_ID,
+            parent_snapshot_id=0,
+            snapshot_generation=0,
+            previous_snapshot_generation=0,
+            next_object_id=file_id + 1,
+            default_key_slot=0,
+            quota_bytes=0,
+            used_bytes=(ext_blocks + root_tree_blocks) * block_bytes,
+            flags=0,
+            reserved=0,
+            root_tree=root_tree_ptr,
+            deadlist_tree=gfs.ZERO_BLOCK_POINTER,
+        )
+        subvol_tree_ptr, _ = writer.build_btree(
+            gfs.TREE_ID_SUBVOLUMES,
+            generation,
+            [(gfs.TreeKey(gfs.ROOT_SUBVOLUME_ID, gfs.RECORD_SUBVOLUME, 0, 0), subvol.pack())],
+        )
+
+        free_start = writer.meta_cursor + 2 * writer.page_blocks
+        free_blocks = writer.data_cursor - free_start
+        fba_ptr, _ = writer.build_btree(
+            gfs.TREE_ID_FREE_BY_ADDRESS,
+            generation,
+            [(gfs.TreeKey(free_start, gfs.RECORD_FREE_BY_ADDRESS, 0, 0), gfs.U64_STRUCT.pack(free_blocks))],
+        )
+        fbs_ptr, _ = writer.build_btree(
+            gfs.TREE_ID_FREE_BY_SIZE,
+            generation,
+            [(gfs.TreeKey(free_blocks, gfs.RECORD_FREE_BY_SIZE, free_start, 0), b"")],
+        )
+
+        backup_block = total_blocks - 1
+        primary_sb = gfs.Superblock(
+            magic=gfs.SUPERBLOCK_MAGIC,
+            format_version=gfs.FORMAT_VERSION_1,
+            flags=gfs.VOLUME_FLAG_CLEAN_UNMOUNT,
+            generation=generation,
+            slot_block_address=1,
+            block_bytes=block_bytes,
+            metadata_page_bytes=page_bytes,
+            total_blocks=total_blocks,
+            free_blocks=free_blocks,
+            next_subvolume_id=2,
+            volume_identifier=bytes(range(16)),
+            directory_hash_salt=salt,
+            intent_log_start_block=0,
+            intent_log_block_count=0,
+            intent_log_head_block=0,
+            intent_log_committed_sequence=0,
+            compatible_features=0,
+            incompatible_features=0,
+            read_only_compatible_features=0,
+            default_checksum_kind=gfs.CHECKSUM_BLAKE3_256,
+            default_compression_kind=gfs.COMPRESSION_NONE,
+            reserved_header0=0,
+            reserved_header1=0,
+            backup_block_address=backup_block,
+            subvolume_tree=subvol_tree_ptr,
+            free_by_address_tree=fba_ptr,
+            free_by_size_tree=fbs_ptr,
+            shared_reference_tree=gfs.ZERO_BLOCK_POINTER,
+            key_table_tree=gfs.ZERO_BLOCK_POINTER,
+        )
+        primary_raw = primary_sb.pack_with_digest()
+        writer.write_at_block(1, primary_raw + b"\x00" * (block_bytes - len(primary_raw)))
+        backup_sb = gfs.Superblock(**{**primary_sb.__dict__, "slot_block_address": backup_block})
+        backup_raw = backup_sb.pack_with_digest()
+        writer.write_at_block(backup_block, backup_raw + b"\x00" * (block_bytes - len(backup_raw)))
+        return ptr.block_address
+
+
+class TestLz4DecompressionAndVolume(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gfs_lz4_test_")
+        self.tmp_dir = self._tmp.name
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_lz4_block_literals_matches_rle_and_extensions(self) -> None:
+        # 1. Empty input and zero-literal final token
+        self.assertEqual(gfs.lz4_decompress_block(b""), b"")
+        self.assertEqual(gfs.lz4_decompress_block(b"\x00"), b"")
+
+        # 2. Short literal-only block
+        self.assertEqual(gfs.lz4_decompress_block(b"\x50hello"), b"hello")
+
+        # 3. Literal length == 15 (single 0 extension byte)
+        lit_15 = b"A" * 15
+        self.assertEqual(gfs.lz4_decompress_block(b"\xf0\x00" + lit_15), lit_15)
+
+        # 4. Long literals using multi-byte 255 extension loop (15 + 255 + 255 + 17 = 542 bytes)
+        lit_542 = bytes((i * 37) & 0xFF for i in range(542))
+        stream_542 = b"\xf0" + _encode_lz4_length_ext(542 - 15) + lit_542
+        self.assertEqual(gfs.lz4_decompress_block(stream_542), lit_542)
+
+        # 5. Short non-overlapping match: "abcd" + match(offset=4, len=4) -> "abcdabcd"
+        self.assertEqual(gfs.lz4_decompress_block(b"\x40abcd\x04\x00"), b"abcdabcd")
+
+        # 6. Overlapping RLE match with offset=1 and long 255-byte extension loop
+        # lit="Z" (1 B) + match(offset=1, match_len=4 + 15 + 255 + 255 + 12 = 541 B) -> 542 * 'Z'
+        rle_stream = b"\x1fZ\x01\x00" + _encode_lz4_length_ext(541 - 4 - 15)
+        self.assertEqual(gfs.lz4_decompress_block(rle_stream), b"Z" * 542)
+
+        # 7. Overlapping multi-byte period match: offset=3, match_len=10 ("abc" -> "abcabcabcabca")
+        self.assertEqual(gfs.lz4_decompress_block(b"\x36abc\x03\x00"), b"abcabcabcabca")
+
+        # 8. Multi-sequence stream with literals + non-overlapping match + RLE + final trailing literals
+        # Seq 1: lit="ABCD" (4), match(offset=4, len=4 -> "ABCD")
+        # Seq 2: lit="!" (1), match(offset=1, len=20 -> "!"*20)
+        # Seq 3: final literals="END!!" (5)
+        multi_stream = (
+            b"\x40ABCD\x04\x00"
+            + b"\x1f!\x01\x00\x01"
+            + b"\x50END!!"
+        )
+        self.assertEqual(gfs.lz4_decompress_block(multi_stream), b"ABCDABCD" + b"!" * 21 + b"END!!")
+
+    def test_lz4_block_corrupt_streams_rejected(self) -> None:
+        corrupt_cases = [
+            b"\xf0",                  # Truncated literal length extension
+            b"\xf0\xff",              # Truncated literal length 255-continuation
+            b"\x50abc",               # Truncated literal payload (claims 5, has 3)
+            b"\x40abcd\x01",          # Truncated 1-byte match offset
+            b"\x40abcd\x00\x00",      # Invalid offset == 0
+            b"\x20ab\x05\x00",        # Offset 5 > current output length 2
+            b"\x1fA\x01\x00",         # Truncated match length extension
+            b"\x1fA\x01\x00\xff",     # Truncated match length 255-continuation
+        ]
+        for bad in corrupt_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(gfs.VolumeCorruptError):
+                    gfs.lz4_decompress_block(bad)
+
+        # Output-cap bomb protection (both literal and match paths)
+        with self.assertRaises(gfs.VolumeCorruptError):
+            gfs.lz4_decompress_block(b"\x50hello", max_output_bytes=4)
+        with self.assertRaises(gfs.VolumeCorruptError):
+            gfs.lz4_decompress_block(b"\x1fA\x01\x00\xff\x00", max_output_bytes=100)
+        with self.assertRaises(ValueError):
+            gfs.lz4_decompress_block(b"", max_output_bytes=-1)
+
+    def test_lz4_extent_volume_verify_cat_and_tamper_guards(self) -> None:
+        # Build a 32 KiB+ file compressed via RLE into a single ~150-byte LZ4 block (1 physical block vs 8 raw!)
+        header_lit = b"GroudonGFS!Z"  # 12 bytes, ends with 'Z'
+        repeat_count = 32700          # match_len = 32700 (offset=1)
+        footer_lit = b"END42"         # 5 trailing literals
+        plain = header_lit + (b"Z" * repeat_count) + footer_lit
+        compressed = (
+            bytes([(len(header_lit) << 4) | 0x0F])
+            + header_lit
+            + b"\x01\x00"
+            + _encode_lz4_length_ext(repeat_count - 4 - 15)
+            + bytes([len(footer_lit) << 4])
+            + footer_lit
+        )
+        self.assertLess(len(compressed), 256)
+        self.assertEqual(gfs.lz4_decompress_block(compressed, max_output_bytes=len(plain)), plain)
+
+        img = os.path.join(self.tmp_dir, "lz4_valid.img")
+        ext_block = _write_single_lz4_file_volume(img, compressed, len(plain))
+
+        # 1. Full verify_volume passes cleanly despite stored_bytes < logical_bytes!
+        report = gfs.verify_volume(img)
+        self.assertTrue(report.ok, msg=report.errors)
+        self.assertEqual(report.generation, 1)
+        self.assertEqual(report.object_count, 2)
+        self.assertEqual(report.extent_count, 1)
+        self.assertEqual(
+            report.reserved_blocks + report.allocated_blocks + report.free_blocks,
+            report.total_blocks,
+        )
+        as_dict = report.to_dict()
+        self.assertEqual(as_dict["generation"], 1)
+        self.assertEqual(as_dict["object_count"], 2)
+        self.assertEqual(as_dict["extent_count"], 1)
+        self.assertEqual(as_dict["free_blocks"], report.free_blocks)
+
+        # 2. VolumeReader + CLI cat + CLI verify + CLI stat all succeed and verify physical block savings!
+        with gfs.VolumeReader(img) as reader:
+            fid = reader.resolve_path("/lz4_sample.bin")
+            obj, _ = reader.get_object_record(fid)
+            self.assertEqual(obj.size_bytes, len(plain))
+            self.assertEqual(obj.allocated_bytes, 4096)
+            self.assertLess(obj.allocated_bytes, obj.size_bytes)
+            self.assertEqual(reader.read_file_bytes(fid), plain)
+
+        cat_res = run_cli("cat", img, "/lz4_sample.bin")
+        self.assertEqual(cat_res.returncode, 0, msg=cat_res.stderr.decode())
+        self.assertEqual(cat_res.stdout, plain)
+
+        ver_res = run_cli("verify", img)
+        self.assertEqual(ver_res.returncode, 0, msg=ver_res.stderr.decode())
+        self.assertIn("VERIFY OK", ver_res.stdout.decode())
+
+        stat_res = run_cli("stat", img, "/lz4_sample.bin")
+        self.assertEqual(stat_res.returncode, 0, msg=stat_res.stderr.decode())
+        self.assertIn("lz4", stat_res.stdout.decode())
+
+        # 3. Flip 1 bit in compressed payload -> BLAKE3 mismatch caught BEFORE decompression!
+        img_bad_hash = os.path.join(self.tmp_dir, "lz4_bad_hash.img")
+        with open(img, "rb") as src, open(img_bad_hash, "wb") as dst:
+            dst.write(src.read())
+        flip_bit_in_file(img_bad_hash, ext_block * 4096 + 3)
+
+        bad_hash_report = gfs.verify_volume(img_bad_hash)
+        self.assertFalse(bad_hash_report.ok)
+        self.assertTrue(any("BLAKE3-256 digest mismatch" in err for err in bad_hash_report.errors))
+        with gfs.VolumeReader(img_bad_hash) as reader:
+            with self.assertRaisesRegex(gfs.VolumeCorruptError, "BLAKE3-256 digest mismatch"):
+                reader.read_file_bytes(reader.resolve_path("/lz4_sample.bin"))
+
+        # 4. Valid BLAKE3 over a corrupt LZ4 stream (offset=0) -> rejected cleanly
+        img_bad_stream = os.path.join(self.tmp_dir, "lz4_bad_stream.img")
+        _write_single_lz4_file_volume(img_bad_stream, b"\x1fA\x00\x00", 8192)
+        bad_stream_report = gfs.verify_volume(img_bad_stream)
+        self.assertFalse(bad_stream_report.ok)
+        self.assertTrue(any("offset 0" in err for err in bad_stream_report.errors))
+        with gfs.VolumeReader(img_bad_stream) as reader:
+            with self.assertRaisesRegex(gfs.VolumeCorruptError, "offset 0"):
+                reader.read_file_bytes(reader.resolve_path("/lz4_sample.bin"))
+
+        # 5. Valid BLAKE3 over valid LZ4 stream whose decompressed length != pointer.logical_bytes -> rejected
+        img_bad_len = os.path.join(self.tmp_dir, "lz4_bad_len.img")
+        _write_single_lz4_file_volume(img_bad_len, b"\x50hello", 8192)
+        bad_len_report = gfs.verify_volume(img_bad_len)
+        self.assertFalse(bad_len_report.ok)
+        self.assertTrue(any("LZ4 decompressed length mismatch" in err for err in bad_len_report.errors))
+        with gfs.VolumeReader(img_bad_len) as reader:
+            with self.assertRaisesRegex(gfs.VolumeCorruptError, "LZ4 decompressed length mismatch"):
+                reader.read_file_bytes(reader.resolve_path("/lz4_sample.bin"))
+
+
+class TestSeedingAndImmutability(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gfs_seed_test_")
+        self.tmp_dir = self._tmp.name
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_cli_pack_mkdir_seed_seed_ro_and_immutable(self) -> None:
+        startup_path = os.path.join(self.tmp_dir, "startup.lua")
+        wallpaper_path = os.path.join(self.tmp_dir, "bg.gvec")
+        config_path = os.path.join(self.tmp_dir, "config.toml")
+        hello_gex_path = os.path.join(self.tmp_dir, "hello.gex")
+        tiny_app_path = os.path.join(self.tmp_dir, "tiny.app")
+
+        startup_bytes = b'print("[startup.lua] boot")\n'
+        wallpaper_bytes = b"gvec 1\n" + (b"rect 0 0 100 100\n" * 400)  # > 4096 B extent-backed
+        config_bytes = b'theme = "dark"\n'
+        hello_gex_bytes = b"GEX1" + bytes((i * 19 + 5) & 0xFF for i in range(12288))  # > 4096 B extent-backed
+        tiny_app_bytes = b"GAPP1_TINY_INLINE_PAYLOAD"
+
+        for p, data in [
+            (startup_path, startup_bytes),
+            (wallpaper_path, wallpaper_bytes),
+            (config_path, config_bytes),
+            (hello_gex_path, hello_gex_bytes),
+            (tiny_app_path, tiny_app_bytes),
+        ]:
+            with open(p, "wb") as out:
+                out.write(data)
+
+        # Mode A: pack WITHOUT source_dir (matching Makefile MKGFS_DISK_RECIPE flags!)
+        img = os.path.join(self.tmp_dir, "disk_seeded.img")
+        res = run_cli(
+            "pack",
+            img,
+            "--size",
+            "4M",
+            "--label",
+            "GroudonDisk",
+            "--ro-dir",
+            "apps",
+            "--immutable",
+            "config.toml",
+            "--mkdir",
+            "home",
+            "home/Documents",
+            "wallpapers",
+            ".trash",
+            "--seed",
+            f"startup.lua={startup_path}",
+            f"wallpapers/bg.gvec={wallpaper_path}",
+            f"config.toml={config_path}",
+            "--seed-ro",
+            f"apps/hello.gex={hello_gex_path}",
+            f"apps/tiny.app={tiny_app_path}",
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr.decode())
+
+        report = gfs.verify_volume(img)
+        self.assertTrue(report.ok, msg=report.errors)
+        self.assertEqual(report.generation, 1)
+        self.assertEqual(report.total_blocks, 1024)
+        self.assertEqual(
+            report.reserved_blocks + report.allocated_blocks + report.free_blocks,
+            report.total_blocks,
+        )
+
+        with gfs.VolumeReader(img) as reader:
+            self.assertEqual(reader.get_volume_label(), "GroudonDisk")
+
+            # Verify immutable directories and files persist OBJECT_FLAG_IMMUTABLE on disk
+            for imm_path in ("/apps", "/apps/hello.gex", "/apps/tiny.app", "/config.toml"):
+                obj, _ = reader.get_object_record(reader.resolve_path(imm_path))
+                self.assertTrue(
+                    obj.flags & gfs.OBJECT_FLAG_IMMUTABLE,
+                    msg=f"Expected OBJECT_FLAG_IMMUTABLE on {imm_path}, got flags={obj.flags:#x}",
+                )
+
+            # Verify mutable directories and files do NOT have OBJECT_FLAG_IMMUTABLE
+            for mut_path in ("/home", "/home/Documents", "/wallpapers", "/.trash", "/startup.lua", "/wallpapers/bg.gvec"):
+                obj, _ = reader.get_object_record(reader.resolve_path(mut_path))
+                self.assertEqual(
+                    obj.flags & gfs.OBJECT_FLAG_IMMUTABLE,
+                    0,
+                    msg=f"Unexpected OBJECT_FLAG_IMMUTABLE on {mut_path}",
+                )
+
+            # Verify inline vs extent flags coexist cleanly with OBJECT_FLAG_IMMUTABLE
+            hello_obj, _ = reader.get_object_record(reader.resolve_path("/apps/hello.gex"))
+            self.assertEqual(hello_obj.flags & gfs.OBJECT_FLAG_INLINE_DATA, 0)
+            tiny_obj, _ = reader.get_object_record(reader.resolve_path("/apps/tiny.app"))
+            self.assertTrue(tiny_obj.flags & gfs.OBJECT_FLAG_INLINE_DATA)
+
+            # Verify exact contents
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/startup.lua")), startup_bytes)
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/wallpapers/bg.gvec")), wallpaper_bytes)
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/config.toml")), config_bytes)
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/apps/hello.gex")), hello_gex_bytes)
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/apps/tiny.app")), tiny_app_bytes)
+
+        # CLI stat / cat / verify checks
+        stat_apps = run_cli("stat", img, "/apps")
+        self.assertEqual(stat_apps.returncode, 0, msg=stat_apps.stderr.decode())
+        self.assertIn("immutable", stat_apps.stdout.decode())
+
+        cat_hello = run_cli("cat", img, "/apps/hello.gex")
+        self.assertEqual(cat_hello.returncode, 0, msg=cat_hello.stderr.decode())
+        self.assertEqual(cat_hello.stdout, hello_gex_bytes)
+
+        # Mode B: pack WITH source_dir + repeatable flags combined
+        src_dir = os.path.join(self.tmp_dir, "base_tree")
+        os.makedirs(os.path.join(src_dir, "docs"))
+        with open(os.path.join(src_dir, "docs", "readme.txt"), "wb") as out:
+            out.write(b"from source_dir")
+
+        img_combo = os.path.join(self.tmp_dir, "disk_combo.img")
+        combo_res = run_cli(
+            "pack",
+            img_combo,
+            src_dir,
+            "--mkdir",
+            "home",
+            "--mkdir",
+            "home/Downloads",
+            "--seed",
+            f"startup.lua={startup_path}",
+            "--seed-ro",
+            f"apps/tiny.app={tiny_app_path}",
+            "--immutable",
+            "docs",
+            "--ro-dir",
+            "apps",
+        )
+        self.assertEqual(combo_res.returncode, 0, msg=combo_res.stderr.decode())
+        self.assertTrue(gfs.verify_volume(img_combo).ok)
+        with gfs.VolumeReader(img_combo) as reader:
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/docs/readme.txt")), b"from source_dir")
+            docs_obj, _ = reader.get_object_record(reader.resolve_path("/docs"))
+            self.assertTrue(docs_obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+            apps_obj, _ = reader.get_object_record(reader.resolve_path("/apps"))
+            self.assertTrue(apps_obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/apps/tiny.app")), tiny_app_bytes)
+
+    def test_python_api_build_gfs_image_and_verification_summary(self) -> None:
+        host_file = Path(self.tmp_dir) / "host_seed.dat"
+        host_bytes = b"from-host-path-payload"
+        host_file.write_bytes(host_bytes)
+
+        disk = Path(self.tmp_dir) / "subdir" / "wave5_api.img"
+        hello_bytes = b"GEX1" * 2048  # 8192 B (extent-backed)
+        startup_bytes = b'print("wave5")\n'
+
+        sb = gfs.build_gfs_image(
+            disk,
+            total_blocks=1024,
+            label="Wave5API",
+            mkdir_paths=["home", "home/Documents"],
+            seeds=[
+                ("startup.lua", startup_bytes),
+                ("from_host.dat", host_file),
+            ],
+            readonly_seeds=[
+                ("apps/hello.gex", hello_bytes),
+            ],
+            immutable_paths=["startup.lua"],
+            immutable_dirs=["apps"],
+        )
+        self.assertEqual(sb.total_blocks, 1024)
+        self.assertEqual(sb.generation, 1)
+
+        summary = gfs.verify_volume(disk)
+        self.assertIsInstance(summary, gfs.VerificationSummary)
+        self.assertTrue(summary.ok, msg=summary.errors)
+        self.assertEqual(summary.total_blocks, 1024)
+        self.assertEqual(summary.generation, 1)
+        self.assertEqual(summary.object_count, 7)  # root, home, Documents, apps, startup.lua, from_host.dat, hello.gex
+        self.assertEqual(summary.extent_count, 1)  # apps/hello.gex (8 KiB)
+        self.assertEqual(
+            summary.reserved_blocks + summary.allocated_blocks + summary.free_blocks,
+            summary.total_blocks,
+        )
+        d = summary.to_dict()
+        for key in (
+            "total_blocks",
+            "free_blocks",
+            "allocated_blocks",
+            "reserved_blocks",
+            "generation",
+            "object_count",
+            "extent_count",
+        ):
+            self.assertIn(key, d)
+            self.assertEqual(d[key], getattr(summary, key))
+
+        with gfs.VolumeReader(disk) as reader:
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/from_host.dat")), host_bytes)
+            self.assertEqual(reader.read_file_bytes(reader.resolve_path("/apps/hello.gex")), hello_bytes)
+            for imm in ("/apps", "/apps/hello.gex", "/startup.lua"):
+                obj, _ = reader.get_object_record(reader.resolve_path(imm))
+                self.assertTrue(obj.flags & gfs.OBJECT_FLAG_IMMUTABLE)
+            for mut in ("/home", "/home/Documents", "/from_host.dat"):
+                obj, _ = reader.get_object_record(reader.resolve_path(mut))
+                self.assertEqual(obj.flags & gfs.OBJECT_FLAG_IMMUTABLE, 0)
+
+    def test_seeding_and_immutability_error_cases(self) -> None:
+        img = os.path.join(self.tmp_dir, "err.img")
+        # pack with neither source_dir nor seeding flags -> error
+        self.assertEqual(run_cli("pack", img).returncode, 1)
+        # malformed --seed without '=' -> error
+        self.assertEqual(run_cli("pack", img, "--seed", "no_equals_here").returncode, 1)
+        # --immutable targeting non-existent path -> error
+        self.assertEqual(run_cli("pack", img, "--mkdir", "home", "--immutable", "missing_dir").returncode, 1)
+        # immutable_dirs targeting a regular file -> NotADirectoryError
+        with self.assertRaises(NotADirectoryError):
+            gfs.build_gfs_image(
+                img,
+                seeds=[("plain.txt", b"hello")],
+                immutable_dirs=["plain.txt"],
+            )
 
 
 if __name__ == "__main__":
