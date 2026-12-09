@@ -1,0 +1,717 @@
+// user/gfs/service/volumes_core.hydro — Zero-Trust Partition Scanner & Declarative Static Magic Matcher
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/gfs/service/volumes_core.hydro -o user/gfs/service/volumes_core.asm
+// Plain English inside and out. Zero C-isms. Zero arbitrary limits. Dual-arch sysv_x64 + aapcs64.
+
+import "user/gfs/core/format.hydro" as format
+import "user/gfs/core/crypto.asm" as crypto
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+// IEEE 802.3 / Ethernet / GPT CRC32 reflected polynomial
+export const IEEE_CRC32_POLYNOMIAL: u32 = 0xEDB88320
+
+// Partition table schemes
+export const SCHEME_UNKNOWN: u8 = 0
+export const SCHEME_MBR: u8     = 1
+export const SCHEME_GPT: u8     = 2
+
+// MBR geometry & constants
+export const MBR_MIN_SECTOR_BYTES: u32      = 512
+export const MBR_PARTITION_TABLE_OFFSET: u64 = 446
+export const MBR_PARTITION_ENTRY_BYTES: u64  = 16
+export const MBR_PARTITION_ENTRY_COUNT: u64  = 4
+export const MBR_SIGNATURE_OFFSET: u64       = 510
+export const MBR_BOOT_SIGNATURE: u16         = 0xAA55
+export const MBR_TYPE_EMPTY: u8              = 0x00
+export const MBR_TYPE_PROTECTIVE_GPT: u8     = 0xEE
+
+// MBR parse outcomes (negative values are canonical format.STATUS_* errors)
+export const MBR_RESULT_OK: i32             = 0
+export const MBR_RESULT_PROTECTIVE_GPT: i32 = 1
+
+// GPT geometry & constants
+export const GPT_MIN_HEADER_BYTES: u32   = 92
+export const GPT_MIN_ENTRY_BYTES: u32    = 128
+export const GPT_REVISION_1_0: u32       = 0x0001_0000
+export const GPT_PRIMARY_HEADER_LBA: u64 = 1
+
+// GPT partition entry parse outcomes (negative values are canonical format.STATUS_* errors)
+export const PARTITION_ENTRY_EMPTY: i32 = 0
+export const PARTITION_ENTRY_VALID: i32 = 1
+
+// Built-in recognized filesystem identifiers
+export const FILESYSTEM_UNKNOWN: u32 = 0
+export const FILESYSTEM_GFS_V1: u32  = 1
+export const FILESYSTEM_FAT32: u32   = 2
+export const FILESYSTEM_EXFAT: u32   = 3
+export const FILESYSTEM_EXT: u32     = 4
+export const FILESYSTEM_APFS: u32    = 5
+export const FILESYSTEM_NTFS: u32    = 6
+export const FILESYSTEM_ISO9660: u32 = 7
+
+// ============================================================================
+// Public Structures (layout=c, verified by const assert)
+// ============================================================================
+
+export struct PartitionDescriptor
+    partition_index: u64
+    start_sector:    u64
+    sector_count:    u64
+    type_guid:       [16]u8
+    unique_guid:     [16]u8
+    attributes:      u64
+    mbr_type:        u8
+    scheme:          u8
+    reserved:        [6]u8
+end
+const assert(sizeof(PartitionDescriptor) == 72)
+
+export struct GptHeaderInfo
+    header_bytes:              u32
+    partition_entry_count:     u32
+    partition_entry_bytes:     u32
+    partition_entries_crc32:   u32
+    my_lba:                    u64
+    alternate_lba:             u64
+    first_usable_lba:          u64
+    last_usable_lba:           u64
+    partition_entry_start_lba: u64
+    disk_guid:                 [16]u8
+end
+const assert(sizeof(GptHeaderInfo) == 72)
+
+export struct ProbeWindow
+    head_bytes:   *const u8
+    head_length:  u64
+    tail_bytes:   *const u8
+    tail_length:  u64
+    volume_bytes: u64
+end
+const assert(sizeof(ProbeWindow) == 40)
+
+export struct MagicCheck
+    offset:         i64
+    expected_bytes: *const u8
+    byte_count:     u32
+    reserved:       u32
+end
+const assert(sizeof(MagicCheck) == 24)
+
+region text
+
+    // ========================================================================
+    // Internal Safe Arithmetic & Unaligned Little-Endian Readers
+    // ========================================================================
+
+    function checked_add_u64(left: u64, right: u64): (bool, u64)
+        local max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        if left > max_u64 - right then
+            return false, 0
+        end
+        return true, left + right
+    end
+
+    function checked_mul_u64(left: u64, right: u64): (bool, u64)
+        if left == 0 or right == 0 then
+            return true, 0
+        end
+        local max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        local half_max: u64 = 0x7FFF_FFFF_FFFF_FFFF
+        local result: u64 = 0
+        local multiplicand: u64 = left
+        local multiplier: u64 = right
+        while multiplier > 0 do
+            if (multiplier & 1) ~= 0 then
+                if result > max_u64 - multiplicand then
+                    return false, 0
+                end
+                result = result + multiplicand
+            end
+            multiplier = multiplier >> 1
+            if multiplier > 0 then
+                if multiplicand > half_max then
+                    return false, 0
+                end
+                multiplicand = multiplicand << 1
+            end
+        end
+        return true, result
+    end
+
+    function read_u16_le(data: *const u8, offset: u64): u16
+        local b0: u16 = data[offset] as u16
+        local b1: u16 = data[offset + 1] as u16
+        return b0 | (b1 << 8)
+    end
+
+    function read_u32_le(data: *const u8, offset: u64): u32
+        local b0: u32 = data[offset] as u32
+        local b1: u32 = data[offset + 1] as u32
+        local b2: u32 = data[offset + 2] as u32
+        local b3: u32 = data[offset + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    end
+
+    function read_u64_le(data: *const u8, offset: u64): u64
+        local low: u64 = read_u32_le(data, offset) as u64
+        local high: u64 = read_u32_le(data, offset + 4) as u64
+        return low | (high << 32)
+    end
+
+    function pointer_add_const(base: *const u8, offset: u64): *const u8
+        return ((base as usize) + (offset as usize)) as *const u8
+    end
+
+    function is_guid_all_zero(guid: *const u8): bool
+        local index: u64 = 0
+        while index < 16 do
+            if guid[index] ~= 0 then
+                return false
+            end
+            index = index + 1
+        end
+        return true
+    end
+
+    function check_gpt_signature(header: *const u8): bool
+        // "EFI PART"
+        return header[0] == 0x45
+            and header[1] == 0x46
+            and header[2] == 0x49
+            and header[3] == 0x20
+            and header[4] == 0x50
+            and header[5] == 0x41
+            and header[6] == 0x52
+            and header[7] == 0x54
+    end
+
+    function has_mbr_boot_signature(sector0: *const u8): bool
+        return sector0[MBR_SIGNATURE_OFFSET] == 0x55
+            and sector0[MBR_SIGNATURE_OFFSET + 1] == 0xAA
+    end
+
+    function probe_window_valid(window: *const ProbeWindow): bool
+        if (window as u64) == 0 then
+            return false
+        end
+        if window.volume_bytes == 0 then
+            return false
+        end
+        if window.head_length > window.volume_bytes then
+            return false
+        end
+        if window.tail_length > window.volume_bytes then
+            return false
+        end
+        if window.head_length > 0 and (window.head_bytes as u64) == 0 then
+            return false
+        end
+        if window.tail_length > 0 and (window.tail_bytes as u64) == 0 then
+            return false
+        end
+        return true
+    end
+
+    // Resolve a signed volume byte offset + length into a read-only pointer inside ProbeWindow.
+    // Returns nil (0) if out of volume bounds, overflowing, or outside the provided head/tail slices.
+    function probe_slice_at(window: *const ProbeWindow, offset: i64, byte_count: u64): *const u8
+        if byte_count == 0 then
+            return 0 as *const u8
+        end
+
+        if offset >= 0 then
+            local absolute_start: u64 = offset as u64
+            local add_ok, absolute_end = checked_add_u64(absolute_start, byte_count)
+            if not add_ok or absolute_end > window.volume_bytes then
+                return 0 as *const u8
+            end
+            if absolute_end <= window.head_length then
+                return pointer_add_const(window.head_bytes, absolute_start)
+            end
+            if window.tail_length > 0 then
+                local tail_start: u64 = window.volume_bytes - window.tail_length
+                if absolute_start >= tail_start then
+                    return pointer_add_const(window.tail_bytes, absolute_start - tail_start)
+                end
+            end
+            return 0 as *const u8
+        end
+
+        // Negative offset: relative to end of volume (volume_bytes + offset).
+        // Two's-complement negation in unsigned arithmetic handles i64::MIN without signed overflow.
+        local zero_u64: u64 = 0
+        local distance_from_end: u64 = zero_u64 - (offset as u64)
+        if distance_from_end > window.volume_bytes then
+            return 0 as *const u8
+        end
+        if byte_count > distance_from_end then
+            return 0 as *const u8
+        end
+        if window.tail_length > 0 and distance_from_end <= window.tail_length then
+            local tail_offset: u64 = window.tail_length - distance_from_end
+            return pointer_add_const(window.tail_bytes, tail_offset)
+        end
+        local absolute_start: u64 = window.volume_bytes - distance_from_end
+        local absolute_end: u64 = absolute_start + byte_count
+        if absolute_end <= window.head_length then
+            return pointer_add_const(window.head_bytes, absolute_start)
+        end
+        return 0 as *const u8
+    end
+
+    // ========================================================================
+    // 1. IEEE 802.3 CRC32 (Ethernet / GPT)
+    // ========================================================================
+
+    export function ieee_crc32_update(running_crc: u32, data: *const u8, byte_count: u64): u32
+        if byte_count == 0 or (data as u64) == 0 then
+            return running_crc
+        end
+        local crc: u32 = running_crc ^ 0xFFFF_FFFF
+        local index: u64 = 0
+        while index < byte_count do
+            crc = crc ^ (data[index] as u32)
+            local bit: u32 = 0
+            while bit < 8 do
+                if (crc & 1) ~= 0 then
+                    crc = (crc >> 1) ^ IEEE_CRC32_POLYNOMIAL
+                else
+                    crc = crc >> 1
+                end
+                bit = bit + 1
+            end
+            index = index + 1
+        end
+        return crc ^ 0xFFFF_FFFF
+    end
+
+    export function ieee_crc32(data: *const u8, byte_count: u64): u32
+        return ieee_crc32_update(0, data, byte_count)
+    end
+
+    // ========================================================================
+    // 2. GUID Comparison
+    // ========================================================================
+
+    export function match_guid_equal(left_guid: *const u8, right_guid: *const u8): bool
+        if (left_guid as u64) == 0 or (right_guid as u64) == 0 then
+            return false
+        end
+        return crypto.compare_bytes(left_guid, right_guid, 16) == 0
+    end
+
+    // ========================================================================
+    // 3. GPT Header Validation & Partition Entry Parser
+    // ========================================================================
+
+    // Validate a primary GPT header at LBA 1 and its full partition entry array.
+    // Handles arbitrary header_size (92..sector_bytes) and arbitrary partition entry counts
+    // directly over caller's buffer without any fixed cap or scratch copy.
+    export function validate_gpt_header(
+        header_sector: *const u8,
+        sector_bytes: u32,
+        total_sectors: u64,
+        entries_buffer: *const u8,
+        entries_buffer_bytes: u64,
+        out_info: *GptHeaderInfo
+    ): i32
+        if (header_sector as u64) == 0 or (entries_buffer as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if sector_bytes < MBR_MIN_SECTOR_BYTES or not format.is_power_of_two_u32(sector_bytes) then
+            return format.STATUS_INVALID
+        end
+        if total_sectors < 4 then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        if not check_gpt_signature(header_sector) then
+            return format.STATUS_INVALID
+        end
+
+        local revision: u32 = read_u32_le(header_sector, 8)
+        if revision ~= GPT_REVISION_1_0 then
+            return format.STATUS_INVALID
+        end
+
+        local header_size: u32 = read_u32_le(header_sector, 12)
+        if header_size < GPT_MIN_HEADER_BYTES or header_size > sector_bytes then
+            return format.STATUS_INVALID
+        end
+
+        local reserved_field: u32 = read_u32_le(header_sector, 20)
+        if reserved_field ~= 0 then
+            return format.STATUS_INVALID
+        end
+
+        // Exact IEEE CRC32 over [0..header_size) with header_crc32 field [16..20) zeroed
+        local stored_header_crc: u32 = read_u32_le(header_sector, 16)
+        local zero_crc_field: [4]u8
+        zero_crc_field[0] = 0
+        zero_crc_field[1] = 0
+        zero_crc_field[2] = 0
+        zero_crc_field[3] = 0
+
+        local computed_header_crc: u32 = ieee_crc32_update(0, header_sector, 16)
+        computed_header_crc = ieee_crc32_update(computed_header_crc, &zero_crc_field[0], 4)
+        local tail_bytes: u64 = (header_size as u64) - 20
+        computed_header_crc = ieee_crc32_update(
+            computed_header_crc,
+            pointer_add_const(header_sector, 20),
+            tail_bytes
+        )
+        if computed_header_crc ~= stored_header_crc then
+            return format.STATUS_CORRUPT
+        end
+
+        local my_lba: u64 = read_u64_le(header_sector, 24)
+        if my_lba ~= GPT_PRIMARY_HEADER_LBA then
+            return format.STATUS_INVALID
+        end
+
+        local alternate_lba: u64 = read_u64_le(header_sector, 32)
+        if alternate_lba <= GPT_PRIMARY_HEADER_LBA or alternate_lba >= total_sectors then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local first_usable_lba: u64 = read_u64_le(header_sector, 40)
+        local last_usable_lba: u64 = read_u64_le(header_sector, 48)
+        if first_usable_lba < 2 then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        if first_usable_lba > last_usable_lba or last_usable_lba >= total_sectors then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local entry_start_lba: u64 = read_u64_le(header_sector, 72)
+        local entry_count: u32 = read_u32_le(header_sector, 80)
+        local entry_size: u32 = read_u32_le(header_sector, 84)
+        local stored_entries_crc: u32 = read_u32_le(header_sector, 88)
+
+        if entry_start_lba < 2 or entry_start_lba >= total_sectors then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        if entry_count == 0 or entry_size < GPT_MIN_ENTRY_BYTES then
+            return format.STATUS_INVALID
+        end
+
+        local mul_ok, entry_array_bytes = checked_mul_u64(entry_count as u64, entry_size as u64)
+        if not mul_ok then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local sector_shift: u64 = format.log2_power_of_two_u32(sector_bytes) as u64
+        local entry_array_sectors: u64 = ((entry_array_bytes - 1) >> sector_shift) + 1
+        local span_ok, entry_end_lba = checked_add_u64(entry_start_lba, entry_array_sectors)
+        if not span_ok or entry_end_lba > total_sectors or entry_end_lba > first_usable_lba then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        if entry_array_bytes > entries_buffer_bytes then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local computed_entries_crc: u32 = ieee_crc32(entries_buffer, entry_array_bytes)
+        if computed_entries_crc ~= stored_entries_crc then
+            return format.STATUS_CORRUPT
+        end
+
+        if (out_info as u64) ~= 0 then
+            out_info.header_bytes = header_size
+            out_info.partition_entry_count = entry_count
+            out_info.partition_entry_bytes = entry_size
+            out_info.partition_entries_crc32 = stored_entries_crc
+            out_info.my_lba = my_lba
+            out_info.alternate_lba = alternate_lba
+            out_info.first_usable_lba = first_usable_lba
+            out_info.last_usable_lba = last_usable_lba
+            out_info.partition_entry_start_lba = entry_start_lba
+            crypto.copy_bytes(&out_info.disk_guid[0], pointer_add_const(header_sector, 56), 16)
+        end
+
+        return format.STATUS_OK
+    end
+
+    // Parse a single GPT partition entry at entry_index directly from entries_buffer.
+    // Returns PARTITION_ENTRY_EMPTY (0) for unused entries (all-zero type_guid),
+    // PARTITION_ENTRY_VALID (1) on valid non-empty entry, or negative STATUS_* on malformed/out-of-bounds entry.
+    export function parse_gpt_partition_entry(
+        header_info: *const GptHeaderInfo,
+        entries_buffer: *const u8,
+        entries_buffer_bytes: u64,
+        entry_index: u64,
+        out_descriptor: *PartitionDescriptor
+    ): i32
+        if (header_info as u64) == 0 or (entries_buffer as u64) == 0 or (out_descriptor as u64) == 0 then
+            return format.STATUS_INVALID
+        end
+        if header_info.partition_entry_bytes < GPT_MIN_ENTRY_BYTES then
+            return format.STATUS_INVALID
+        end
+        if entry_index >= (header_info.partition_entry_count as u64) then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local entry_size: u64 = header_info.partition_entry_bytes as u64
+        local mul_ok, entry_offset = checked_mul_u64(entry_index, entry_size)
+        if not mul_ok then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        local end_ok, entry_end = checked_add_u64(entry_offset, entry_size)
+        if not end_ok or entry_end > entries_buffer_bytes then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local entry_ptr: *const u8 = pointer_add_const(entries_buffer, entry_offset)
+        if is_guid_all_zero(entry_ptr) then
+            crypto.zero_bytes(out_descriptor as *u8, sizeof(PartitionDescriptor) as u64)
+            return PARTITION_ENTRY_EMPTY
+        end
+
+        local first_lba: u64 = read_u64_le(entry_ptr, 32)
+        local last_lba: u64 = read_u64_le(entry_ptr, 40)
+        local attributes: u64 = read_u64_le(entry_ptr, 48)
+
+        if first_lba > last_lba then
+            return format.STATUS_INVALID
+        end
+        if first_lba < header_info.first_usable_lba or last_lba > header_info.last_usable_lba then
+            return format.STATUS_OUT_OF_RANGE
+        end
+
+        local span: u64 = last_lba - first_lba
+        local max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        if span == max_u64 then
+            return format.STATUS_OUT_OF_RANGE
+        end
+        local sector_count: u64 = span + 1
+
+        crypto.zero_bytes(out_descriptor as *u8, sizeof(PartitionDescriptor) as u64)
+        out_descriptor.partition_index = entry_index
+        out_descriptor.start_sector = first_lba
+        out_descriptor.sector_count = sector_count
+        crypto.copy_bytes(&out_descriptor.type_guid[0], entry_ptr, 16)
+        crypto.copy_bytes(&out_descriptor.unique_guid[0], pointer_add_const(entry_ptr, 16), 16)
+        out_descriptor.attributes = attributes
+        out_descriptor.mbr_type = 0
+        out_descriptor.scheme = SCHEME_GPT
+
+        return PARTITION_ENTRY_VALID
+    end
+
+    // ========================================================================
+    // 4. MBR Partition Table Parser & Protective MBR Detection
+    // ========================================================================
+
+    export function is_protective_mbr(sector0: *const u8, sector_bytes: u32): bool
+        if (sector0 as u64) == 0 or sector_bytes < MBR_MIN_SECTOR_BYTES then
+            return false
+        end
+        if not has_mbr_boot_signature(sector0) then
+            return false
+        end
+        local slot: u64 = 0
+        while slot < MBR_PARTITION_ENTRY_COUNT do
+            local entry_offset: u64 = MBR_PARTITION_TABLE_OFFSET + slot * MBR_PARTITION_ENTRY_BYTES
+            local partition_type: u8 = sector0[entry_offset + 4]
+            if partition_type == MBR_TYPE_PROTECTIVE_GPT then
+                local start_lba: u32 = read_u32_le(sector0, entry_offset + 8)
+                local sector_count: u32 = read_u32_le(sector0, entry_offset + 12)
+                if start_lba >= 1 and sector_count > 0 then
+                    return true
+                end
+            end
+            slot = slot + 1
+        end
+        return false
+    end
+
+    // Parse an MBR sector (LBA 0) into PartitionDescriptors.
+    // Returns:
+    //   (MBR_RESULT_PROTECTIVE_GPT, 0) when a GPT Protective MBR (0xEE) is detected
+    //   (MBR_RESULT_OK, count)         on valid MBR partition table
+    //   (STATUS_*, 0)                  on invalid signature, malformed entry, or out-of-range sectors
+    export function parse_mbr_partitions(
+        sector0: *const u8,
+        sector_bytes: u32,
+        total_sectors: u64,
+        out_descriptors: *PartitionDescriptor,
+        max_descriptors: u64
+    ): (i32, u64)
+        if (sector0 as u64) == 0 or sector_bytes < MBR_MIN_SECTOR_BYTES or total_sectors == 0 then
+            return format.STATUS_INVALID, 0
+        end
+        if max_descriptors > 0 and (out_descriptors as u64) == 0 then
+            return format.STATUS_INVALID, 0
+        end
+        if not has_mbr_boot_signature(sector0) then
+            return format.STATUS_INVALID, 0
+        end
+
+        // Detect Protective MBR (0xEE) before interpreting entries as legacy MBR partitions
+        if is_protective_mbr(sector0, sector_bytes) then
+            return MBR_RESULT_PROTECTIVE_GPT, 0
+        end
+
+        local descriptor_bytes: u64 = sizeof(PartitionDescriptor) as u64
+        local written_count: u64 = 0
+        local slot: u64 = 0
+        while slot < MBR_PARTITION_ENTRY_COUNT do
+            local entry_offset: u64 = MBR_PARTITION_TABLE_OFFSET + slot * MBR_PARTITION_ENTRY_BYTES
+            local partition_type: u8 = sector0[entry_offset + 4]
+            if partition_type ~= MBR_TYPE_EMPTY then
+                if partition_type == MBR_TYPE_PROTECTIVE_GPT then
+                    return format.STATUS_INVALID, 0
+                end
+                local start_lba: u64 = read_u32_le(sector0, entry_offset + 8) as u64
+                local sector_count: u64 = read_u32_le(sector0, entry_offset + 12) as u64
+                if start_lba == 0 or sector_count == 0 then
+                    return format.STATUS_INVALID, 0
+                end
+                local add_ok, end_lba = checked_add_u64(start_lba, sector_count)
+                if not add_ok or end_lba > total_sectors then
+                    return format.STATUS_OUT_OF_RANGE, 0
+                end
+                if written_count >= max_descriptors then
+                    return format.STATUS_OUT_OF_RANGE, written_count
+                end
+
+                local target_ptr: *u8 = ((out_descriptors as usize) + (written_count * descriptor_bytes) as usize) as *u8
+                crypto.zero_bytes(target_ptr, descriptor_bytes)
+                local target: *PartitionDescriptor = target_ptr as *PartitionDescriptor
+                target.partition_index = slot
+                target.start_sector = start_lba
+                target.sector_count = sector_count
+                target.mbr_type = partition_type
+                target.scheme = SCHEME_MBR
+                written_count = written_count + 1
+            end
+            slot = slot + 1
+        end
+
+        return MBR_RESULT_OK, written_count
+    end
+
+    // ========================================================================
+    // 5. Declarative Static Magic Matcher & Built-in Filesystem Recognizer
+    // ========================================================================
+
+    // Evaluate all MagicCheck assertions against a read-only ProbeWindow.
+    // Fails closed on empty rules, null pointers, or out-of-bounds offsets.
+    // Executes zero untrusted code and enforces zero cap on check_count.
+    export function evaluate_magic_rule(
+        window: *const ProbeWindow,
+        checks: *const MagicCheck,
+        check_count: u64
+    ): bool
+        if not probe_window_valid(window) then
+            return false
+        end
+        if (checks as u64) == 0 or check_count == 0 then
+            return false
+        end
+
+        local check_stride: u64 = sizeof(MagicCheck) as u64
+        local index: u64 = 0
+        while index < check_count do
+            local check: *const MagicCheck = ((checks as usize) + (index * check_stride) as usize) as *const MagicCheck
+            if check.byte_count == 0 or (check.expected_bytes as u64) == 0 then
+                return false
+            end
+            local length: u64 = check.byte_count as u64
+            local slice: *const u8 = probe_slice_at(window, check.offset, length)
+            if (slice as u64) == 0 then
+                return false
+            end
+            if crypto.compare_bytes(slice, check.expected_bytes, length) ~= 0 then
+                return false
+            end
+            index = index + 1
+        end
+
+        return true
+    end
+
+    // Identify built-in filesystems statically from a read-only ProbeWindow:
+    //   - GFS v1:  "GROUDFS1" at 0 + format_version == 1 (LE u32) at 8
+    //   - FAT32:   0x55 0xAA at 510 + "FAT32   " at 82
+    //   - exFAT:   "EXFAT   " at 3
+    //   - NTFS:    "NTFS    " at 3
+    //   - APFS:    "NXSB" at 32
+    //   - ext2/3/4: 0xEF53 LE at 1080
+    //   - ISO9660: "CD001" at 32769
+    export function identify_builtin_filesystem(window: *const ProbeWindow): u32
+        if not probe_window_valid(window) then
+            return FILESYSTEM_UNKNOWN
+        end
+
+        // 1. Native GFS v1: "GROUDFS1" at offset 0 + format_version == 1 at offset 8
+        local gfs_header: *const u8 = probe_slice_at(window, 0, 12)
+        if (gfs_header as u64) ~= 0 then
+            if format.check_superblock_magic(gfs_header) then
+                local version: u32 = read_u32_le(gfs_header, 8)
+                if version == format.FORMAT_VERSION_1 then
+                    return FILESYSTEM_GFS_V1
+                end
+            end
+        end
+
+        // 2. FAT32: 0x55 0xAA at offset 510 + "FAT32   " at offset 82
+        local fat_sig: *const u8 = probe_slice_at(window, 510, 2)
+        local fat_label: *const u8 = probe_slice_at(window, 82, 8)
+        if (fat_sig as u64) ~= 0 and (fat_label as u64) ~= 0 then
+            if fat_sig[0] == 0x55 and fat_sig[1] == 0xAA
+                and fat_label[0] == 0x46 and fat_label[1] == 0x41 and fat_label[2] == 0x54
+                and fat_label[3] == 0x33 and fat_label[4] == 0x32 and fat_label[5] == 0x20
+                and fat_label[6] == 0x20 and fat_label[7] == 0x20 then
+                return FILESYSTEM_FAT32
+            end
+        end
+
+        // 3. exFAT ("EXFAT   " at 3) and NTFS ("NTFS    " at 3)
+        local oem_name: *const u8 = probe_slice_at(window, 3, 8)
+        if (oem_name as u64) ~= 0 then
+            if oem_name[0] == 0x45 and oem_name[1] == 0x58 and oem_name[2] == 0x46
+                and oem_name[3] == 0x41 and oem_name[4] == 0x54 and oem_name[5] == 0x20
+                and oem_name[6] == 0x20 and oem_name[7] == 0x20 then
+                return FILESYSTEM_EXFAT
+            end
+            if oem_name[0] == 0x4E and oem_name[1] == 0x54 and oem_name[2] == 0x46
+                and oem_name[3] == 0x53 and oem_name[4] == 0x20 and oem_name[5] == 0x20
+                and oem_name[6] == 0x20 and oem_name[7] == 0x20 then
+                return FILESYSTEM_NTFS
+            end
+        end
+
+        // 4. APFS: "NXSB" at offset 32
+        local apfs_magic: *const u8 = probe_slice_at(window, 32, 4)
+        if (apfs_magic as u64) ~= 0 then
+            if apfs_magic[0] == 0x4E and apfs_magic[1] == 0x58
+                and apfs_magic[2] == 0x53 and apfs_magic[3] == 0x42 then
+                return FILESYSTEM_APFS
+            end
+        end
+
+        // 5. ext2 / ext3 / ext4: 0xEF53 little-endian (0x53, 0xEF) at offset 1080
+        local ext_magic: *const u8 = probe_slice_at(window, 1080, 2)
+        if (ext_magic as u64) ~= 0 then
+            if read_u16_le(ext_magic, 0) == 0xEF53 then
+                return FILESYSTEM_EXT
+            end
+        end
+
+        // 6. ISO9660: "CD001" at offset 32769
+        local iso_magic: *const u8 = probe_slice_at(window, 32769, 5)
+        if (iso_magic as u64) ~= 0 then
+            if iso_magic[0] == 0x43 and iso_magic[1] == 0x44 and iso_magic[2] == 0x30
+                and iso_magic[3] == 0x30 and iso_magic[4] == 0x31 then
+                return FILESYSTEM_ISO9660
+            end
+        end
+
+        return FILESYSTEM_UNKNOWN
+    end
+
+end
