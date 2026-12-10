@@ -832,8 +832,12 @@ bind_object_tree_hooks:
         if sb.total_blocks == 0 then
             return format.STATUS_CORRUPT
         end
-        local sb_total_bytes: u64 = sb.total_blocks * (sb.block_bytes as u64)
-        if volume_total_bytes > 0 and sb_total_bytes > volume_total_bytes then
+        local blk_shift: u64 = format.log2_power_of_two_u32(sb.block_bytes) as u64
+        local max_u64_blocks: u64 = 0xFFFF_FFFF_FFFF_FFFF >> blk_shift
+        if sb.total_blocks > max_u64_blocks then
+            return format.STATUS_CORRUPT
+        end
+        if volume_total_bytes > 0 and sb.total_blocks > (volume_total_bytes >> blk_shift) then
             return format.STATUS_CORRUPT
         end
         if sb.backup_block_address ~= sb.total_blocks - 1 then

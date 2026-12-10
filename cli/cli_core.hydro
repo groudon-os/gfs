@@ -1,0 +1,2107 @@
+// user/gfs/cli/cli_core.hydro — Freestanding Dual-Arch CLI Logic for gfs-tool
+// Subcommands: pack, verify, info (inspect), ls (list), cat, stat
+// Wraps user/gfs/core/{format,crypto,tree,allocator,volume}.asm directly with zero duplicated filesystem logic!
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/gfs/cli/cli_core.hydro -o user/gfs/cli/cli_core.asm
+
+import "user/gfs/core/format.hydro" as format
+import "user/gfs/core/crypto.asm" as crypto
+import "user/gfs/core/storage_io.asm" as storage_io
+import "user/gfs/core/volume.hydro" as volume
+import "user/gfs/cli/host_io.asm" as io
+
+const MAX_WALK_DEPTH: u64    = 64
+const IO_CHUNK_BYTES: u64    = 1048576 // 1 MiB (matches volume.MAX_EXTENT_BYTES)
+const GETDENTS_BUF_BYTES: u64 = 16384
+const INITIAL_LIST_CAP: u64  = 64
+const INITIAL_NAME_CAP: u64  = 4096
+
+struct IdList
+    items:    *u64
+    count:    u64
+    capacity: u64
+end
+
+struct PackContext
+    vol:      *volume.VolumeState
+    imm_list: *IdList
+    io_buf:   *u8
+    io_cap:   u64
+end
+
+struct DirEntrySpan
+    name_off: u64
+    name_len: u64
+    d_type:   u8
+    pad0:     u8
+    pad1:     u16
+    pad2:     u32
+end
+const assert(sizeof(DirEntrySpan) == 24)
+
+struct WalkFrame
+    dir_fd:      i64
+    gfs_dir_id:  u64
+    names_buf:   *u8
+    names_len:   u64
+    names_cap:   u64
+    entries:     *DirEntrySpan
+    entry_count: u64
+    entry_cap:   u64
+    next_idx:    u64
+end
+
+struct LsEntry
+    name_off:  u64
+    name_len:  u64
+    size:      u64
+    kind:      u16
+    flags:     u16
+    reserved:  u32
+end
+const assert(sizeof(LsEntry) == 32)
+
+region text
+
+    // ========================================================================
+    // String, Comparison & Formatting Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        if s == nil then return 0 end
+        local n: u64 = 0
+        while s[n] ~= 0 do
+            n += 1
+        end
+        return n
+    end
+
+    function cstr_eq(a: *const u8, b: *const u8): bool
+        if a == nil or b == nil then return false end
+        local i: u64 = 0
+        while true do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca ~= cb then return false end
+            if ca == 0 then return true end
+            i += 1
+        end
+        return false
+    end
+
+    function bytes_cmp(a: *const u8, alen: u64, b: *const u8, blen: u64): i32
+        local min_len: u64 = alen
+        if blen < min_len then
+            min_len = blen
+        end
+        local i: u64 = 0
+        while i < min_len do
+            if a[i] < b[i] then return -1 end
+            if a[i] > b[i] then return 1 end
+            i += 1
+        end
+        if alen < blen then return -1 end
+        if alen > blen then return 1 end
+        return 0
+    end
+
+    function is_flag_arg(s: *const u8): bool
+        if s == nil then return false end
+        return s[0] == 45 and s[1] == 45 // "--"
+    end
+
+    function out_bytes(fd: u64, ptr: *const u8, len: u64)
+        if len > 0 then
+            io.write_fd(fd, ptr, len)
+        end
+    end
+
+    function out_cstr(fd: u64, s: *const u8)
+        out_bytes(fd, s, cstr_len(s))
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(fd: u64, v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        out_bytes(fd, &buf[pos], 32 - pos)
+    end
+
+    function out_u64_right(fd: u64, v: u64, width: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        local digits: u64 = 32 - pos
+        local spaces: [32]u8
+        local si: u64 = 0
+        while si < 32 do
+            spaces[si] = 32
+            si += 1
+        end
+        if digits < width then
+            local pad: u64 = width - digits
+            if pad > 32 then pad = 32 end
+            out_bytes(fd, &spaces[0], pad)
+        end
+        out_bytes(fd, &buf[pos], digits)
+    end
+
+    function out_i64(fd: u64, v: i64)
+        if v < 0 then
+            out_cstr(fd, "-")
+            out_u64(fd, (0 - v) as u64)
+        else
+            out_u64(fd, v as u64)
+        end
+    end
+
+    function out_hex_bytes(fd: u64, data: *const u8, len: u64)
+        local hex: *const u8 = "0123456789abcdef"
+        local pair: [2]u8
+        local i: u64 = 0
+        while i < len do
+            local b: u8 = data[i]
+            pair[0] = hex[((b >> 4) & 15) as u64]
+            pair[1] = hex[(b & 15) as u64]
+            out_bytes(fd, &pair[0], 2)
+            i += 1
+        end
+    end
+
+    function out_uuid(fd: u64, id16: *const u8)
+        out_hex_bytes(fd, &id16[0], 4)
+        out_cstr(fd, "-")
+        out_hex_bytes(fd, &id16[4], 2)
+        out_cstr(fd, "-")
+        out_hex_bytes(fd, &id16[6], 2)
+        out_cstr(fd, "-")
+        out_hex_bytes(fd, &id16[8], 2)
+        out_cstr(fd, "-")
+        out_hex_bytes(fd, &id16[10], 6)
+    end
+
+    function out_human_bytes(fd: u64, total: u64)
+        if total >= 1073741824 then
+            local whole: u64 = total >> 30
+            local rem: u64 = ((total & 1073741823) * 10) >> 30
+            out_u64(fd, whole)
+            out_cstr(fd, ".")
+            out_u64(fd, rem)
+            out_cstr(fd, " GiB")
+        elseif total >= 1048576 then
+            local whole: u64 = total >> 20
+            local rem: u64 = ((total & 1048575) * 10) >> 20
+            out_u64(fd, whole)
+            out_cstr(fd, ".")
+            out_u64(fd, rem)
+            out_cstr(fd, " MiB")
+        elseif total >= 1024 then
+            local whole: u64 = total >> 10
+            local rem: u64 = ((total & 1023) * 10) >> 10
+            out_u64(fd, whole)
+            out_cstr(fd, ".")
+            out_u64(fd, rem)
+            out_cstr(fd, " KiB")
+        else
+            out_u64(fd, total)
+            out_cstr(fd, " B")
+        end
+    end
+
+    function status_name(st: i32): *const u8
+        if st == format.STATUS_OK then return "STATUS_OK" end
+        if st == format.STATUS_INVALID then return "STATUS_INVALID" end
+        if st == format.STATUS_BAD_HANDLE then return "STATUS_BAD_HANDLE" end
+        if st == format.STATUS_ACCESS_DENIED then return "STATUS_ACCESS_DENIED" end
+        if st == format.STATUS_NO_MEMORY then return "STATUS_NO_MEMORY" end
+        if st == format.STATUS_QUOTA then return "STATUS_QUOTA" end
+        if st == format.STATUS_NOT_FOUND then return "STATUS_NOT_FOUND" end
+        if st == format.STATUS_EXISTS then return "STATUS_EXISTS" end
+        if st == format.STATUS_IO_ERROR then return "STATUS_IO_ERROR/CORRUPT" end
+        if st == format.STATUS_UNSUPPORTED then return "STATUS_UNSUPPORTED" end
+        if st == format.STATUS_OUT_OF_RANGE then return "STATUS_OUT_OF_RANGE" end
+        return "STATUS_ERROR"
+    end
+
+    function parse_u64_cstr(s: *const u8): (u64, bool)
+        if s == nil or s[0] == 0 then return 0, false end
+        local val: u64 = 0
+        local i: u64 = 0
+        while s[i] ~= 0 do
+            local ch: u8 = s[i]
+            if ch < 48 or ch > 57 then
+                return 0, false
+            end
+            local digit: u64 = (ch - 48) as u64
+            if val > 1844674407370955161 or (val == 1844674407370955161 and digit > 5) then
+                return 0, false
+            end
+            val = val * 10 + digit
+            i += 1
+        end
+        return val, true
+    end
+
+    function parse_byte_size(s: *const u8): (u64, bool)
+        if s == nil or s[0] == 0 then return 0, false end
+        local val: u64 = 0
+        local i: u64 = 0
+        while s[i] >= 48 and s[i] <= 57 do
+            local digit: u64 = (s[i] - 48) as u64
+            if val > 1844674407370955161 or (val == 1844674407370955161 and digit > 5) then
+                return 0, false
+            end
+            val = val * 10 + digit
+            i += 1
+        end
+        if i == 0 then
+            return 0, false
+        end
+        local suf: u8 = s[i]
+        if suf == 0 then
+            return val, true
+        end
+        // Accept K/KiB/KB, M/MiB/MB, G/GiB/GB (upper or lower)
+        local shift: u64 = 0
+        if suf == 75 or suf == 107 then       // 'K' / 'k'
+            shift = 10
+        elseif suf == 77 or suf == 109 then   // 'M' / 'm'
+            shift = 20
+        elseif suf == 71 or suf == 103 then   // 'G' / 'g'
+            shift = 30
+        elseif suf == 66 or suf == 98 then    // 'B' / 'b'
+            if s[i + 1] ~= 0 then return 0, false end
+            return val, true
+        else
+            return 0, false
+        end
+        local n1: u8 = s[i + 1]
+        if n1 ~= 0 then
+            if (n1 == 66 or n1 == 98) and s[i + 2] == 0 then
+                // KB / MB / GB
+            elseif (n1 == 73 or n1 == 105) and (s[i + 2] == 66 or s[i + 2] == 98) and s[i + 3] == 0 then
+                // KiB / MiB / GiB
+            else
+                return 0, false
+            end
+        end
+        if shift == 30 and val > 17179869183 then
+            return 0, false
+        end
+        if shift == 20 and val > 17592186044415 then
+            return 0, false
+        end
+        if shift == 10 and val > 18014398509481983 then
+            return 0, false
+        end
+        return val << shift, true
+    end
+
+    function split_eq_spec(spec: *const u8): (u64, bool)
+        if spec == nil then return 0, false end
+        local i: u64 = 0
+        while spec[i] ~= 0 and spec[i] ~= 61 do // '='
+            i += 1
+        end
+        if i == 0 or spec[i] ~= 61 then
+            return 0, false
+        end
+        if spec[i + 1] == 0 then
+            return 0, false
+        end
+        return i, true
+    end
+
+    function ensure_host_parent_dirs(path: *const u8)
+        local len: u64 = cstr_len(path)
+        if len == 0 then return end
+        local tmp: *u8 = io.alloc_anon(len + 1)
+        if tmp == nil then return end
+        local i: u64 = 0
+        while i < len do
+            if path[i] == 47 and i > 0 then // '/'
+                tmp[i] = 0
+                io.mkdir_one(tmp as *const u8)
+            end
+            tmp[i] = path[i]
+            i += 1
+        end
+        io.free_anon(tmp, len + 1)
+    end
+
+    // ========================================================================
+    // Dynamic Object ID List (for deferred OBJECT_FLAG_IMMUTABLE pass)
+    // ========================================================================
+
+    function id_list_init(list: *IdList)
+        list.items = nil
+        list.count = 0
+        list.capacity = 0
+    end
+
+    function id_list_free(list: *IdList)
+        if list.items ~= nil and list.capacity > 0 then
+            io.free_anon(list.items as *u8, list.capacity * 8)
+        end
+        list.items = nil
+        list.count = 0
+        list.capacity = 0
+    end
+
+    function id_list_push(list: *IdList, id: u64): i32
+        if list.count == list.capacity then
+            local new_cap: u64 = INITIAL_LIST_CAP
+            if list.capacity > 0 then
+                new_cap = list.capacity * 2
+            end
+            local raw: *u8 = io.alloc_anon(new_cap * 8)
+            if raw == nil then
+                return format.STATUS_NO_MEMORY
+            end
+            if list.items ~= nil and list.count > 0 then
+                crypto.copy_bytes(raw, list.items as *const u8, list.count * 8)
+                io.free_anon(list.items as *u8, list.capacity * 8)
+            end
+            list.items = raw as *u64
+            list.capacity = new_cap
+        end
+        list.items[list.count] = id
+        list.count += 1
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Volume Path Resolution & Directory Auto-Creation
+    // ========================================================================
+
+    function is_dot_or_dotdot(seg: *const u8, seg_len: u64): bool
+        if seg_len == 1 and seg[0] == 46 then return true end
+        if seg_len == 2 and seg[0] == 46 and seg[1] == 46 then return true end
+        return false
+    end
+
+    function resolve_volume_path(
+        vol: *volume.VolumeState,
+        path: *const u8,
+        path_len: u64,
+        out_id: *u64,
+        out_kind: *u16
+    ): i32
+        local cur_id: u64 = format.ROOT_DIRECTORY_ID
+        local cur_kind: u16 = format.OBJECT_KIND_DIRECTORY
+        local pos: u64 = 0
+
+        while pos < path_len do
+            while pos < path_len and path[pos] == 47 do
+                pos += 1
+            end
+            if pos >= path_len then
+                break
+            end
+            local seg_start: u64 = pos
+            while pos < path_len and path[pos] ~= 47 do
+                pos += 1
+            end
+            local seg_len: u64 = pos - seg_start
+            local seg_ptr: *const u8 = &path[seg_start]
+            if is_dot_or_dotdot(seg_ptr, seg_len) then
+                return format.STATUS_INVALID
+            end
+            if cur_kind ~= format.OBJECT_KIND_DIRECTORY then
+                return format.STATUS_NOT_FOUND
+            end
+            local next_id: u64 = 0
+            local next_kind: u16 = 0
+            local st: i32 = volume.lookup_child(vol, cur_id, seg_ptr, seg_len, &next_id, &next_kind)
+            if st ~= format.STATUS_OK then
+                return st
+            end
+            cur_id = next_id
+            cur_kind = next_kind
+        end
+
+        if out_id ~= nil then out_id.* = cur_id end
+        if out_kind ~= nil then out_kind.* = cur_kind end
+        return format.STATUS_OK
+    end
+
+    function ensure_directory_path(
+        vol: *volume.VolumeState,
+        path: *const u8,
+        path_len: u64,
+        out_dir_id: *u64
+    ): i32
+        local cur_id: u64 = format.ROOT_DIRECTORY_ID
+        local pos: u64 = 0
+        local saw_segment: bool = false
+
+        while pos < path_len do
+            while pos < path_len and path[pos] == 47 do
+                pos += 1
+            end
+            if pos >= path_len then
+                break
+            end
+            local seg_start: u64 = pos
+            while pos < path_len and path[pos] ~= 47 do
+                pos += 1
+            end
+            local seg_len: u64 = pos - seg_start
+            local seg_ptr: *const u8 = &path[seg_start]
+            if is_dot_or_dotdot(seg_ptr, seg_len) then
+                return format.STATUS_INVALID
+            end
+            saw_segment = true
+
+            local child_id: u64 = 0
+            local child_kind: u16 = 0
+            local st: i32 = volume.lookup_child(vol, cur_id, seg_ptr, seg_len, &child_id, &child_kind)
+            if st == format.STATUS_OK then
+                if child_kind ~= format.OBJECT_KIND_DIRECTORY then
+                    return format.STATUS_EXISTS
+                end
+                cur_id = child_id
+            elseif st == format.STATUS_NOT_FOUND then
+                local cr_st: i32 = volume.create_directory(vol, cur_id, seg_ptr, seg_len, &child_id)
+                if cr_st ~= format.STATUS_OK then
+                    return cr_st
+                end
+                cur_id = child_id
+            else
+                return st
+            end
+        end
+
+        if not saw_segment then
+            return format.STATUS_INVALID
+        end
+        if out_dir_id ~= nil then
+            out_dir_id.* = cur_id
+        end
+        return format.STATUS_OK
+    end
+
+    function ensure_parent_and_leaf(
+        vol: *volume.VolumeState,
+        path: *const u8,
+        path_len: u64,
+        out_parent_id: *u64,
+        out_leaf_off: *u64,
+        out_leaf_len: *u64
+    ): i32
+        // Trim trailing slashes
+        local end_pos: u64 = path_len
+        while end_pos > 0 and path[end_pos - 1] == 47 do
+            end_pos -= 1
+        end
+        if end_pos == 0 then
+            return format.STATUS_INVALID
+        end
+
+        // Find start of final segment
+        local leaf_start: u64 = end_pos
+        while leaf_start > 0 and path[leaf_start - 1] ~= 47 do
+            leaf_start -= 1
+        end
+        local leaf_len: u64 = end_pos - leaf_start
+        local leaf_ptr: *const u8 = &path[leaf_start]
+        if leaf_len == 0 or is_dot_or_dotdot(leaf_ptr, leaf_len) then
+            return format.STATUS_INVALID
+        end
+
+        local parent_id: u64 = format.ROOT_DIRECTORY_ID
+        // Check whether there is any non-slash segment before leaf_start
+        local p: u64 = 0
+        local has_parent: bool = false
+        while p < leaf_start do
+            if path[p] ~= 47 then
+                has_parent = true
+                break
+            end
+            p += 1
+        end
+        if has_parent then
+            local st: i32 = ensure_directory_path(vol, path, leaf_start, &parent_id)
+            if st ~= format.STATUS_OK then
+                return st
+            end
+        end
+
+        out_parent_id.* = parent_id
+        out_leaf_off.* = leaf_start
+        out_leaf_len.* = leaf_len
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Host File Streaming & Deterministic Symlink-Proof Directory Walker
+    // ========================================================================
+
+    function stream_fd_to_file(
+        vol: *volume.VolumeState,
+        file_id: u64,
+        src_fd: i64,
+        expected_size: u64,
+        io_buf: *u8,
+        io_cap: u64
+    ): i32
+        local offset: u64 = 0
+        while offset < expected_size do
+            local to_read: u64 = expected_size - offset
+            if to_read > io_cap then
+                to_read = io_cap
+            end
+            local got: i64 = io.read_fd(src_fd, io_buf, to_read)
+            if got <= 0 then
+                return format.STATUS_IO_ERROR
+            end
+            local wr_st: i32 = volume.write_file(vol, file_id, offset, io_buf as *const u8, got as u64)
+            if wr_st ~= format.STATUS_OK then
+                return wr_st
+            end
+            offset += got as u64
+        end
+        return format.STATUS_OK
+    end
+
+    function seed_file_from_host(
+        pack: *PackContext,
+        dst_ptr: *const u8,
+        dst_len: u64,
+        host_path: *const u8,
+        immutable: bool
+    ): i32
+        local parent_id: u64 = 0
+        local leaf_off: u64 = 0
+        local leaf_len: u64 = 0
+        local p_st: i32 = ensure_parent_and_leaf(pack.vol, dst_ptr, dst_len, &parent_id, &leaf_off, &leaf_len)
+        if p_st ~= format.STATUS_OK then
+            return p_st
+        end
+        local leaf_ptr: *const u8 = &dst_ptr[leaf_off]
+
+        local file_size: u64 = 0
+        local fd: i64 = io.open_file_ro(io.AT_FDCWD, host_path, 0, &file_size)
+        if fd < 0 then
+            out_cstr(2, "gfs-tool: cannot open host file: ")
+            out_cstr(2, host_path)
+            out_cstr(2, "\n")
+            return format.STATUS_IO_ERROR
+        end
+
+        local file_id: u64 = 0
+        local cr_st: i32 = volume.create_file(pack.vol, parent_id, leaf_ptr, leaf_len, &file_id)
+        if cr_st ~= format.STATUS_OK then
+            io.close_fd(fd)
+            return cr_st
+        end
+
+        local wr_st: i32 = stream_fd_to_file(pack.vol, file_id, fd, file_size, pack.io_buf, pack.io_cap)
+        io.close_fd(fd)
+        if wr_st ~= format.STATUS_OK then
+            return wr_st
+        end
+
+        if immutable then
+            return id_list_push(pack.imm_list, file_id)
+        end
+        return format.STATUS_OK
+    end
+
+    function frame_free(f: *WalkFrame)
+        if f.dir_fd >= 0 then
+            io.close_fd(f.dir_fd)
+            f.dir_fd = -1
+        end
+        if f.names_buf ~= nil and f.names_cap > 0 then
+            io.free_anon(f.names_buf, f.names_cap)
+        end
+        if f.entries ~= nil and f.entry_cap > 0 then
+            io.free_anon(f.entries as *u8, f.entry_cap * (sizeof(DirEntrySpan) as u64))
+        end
+        f.names_buf = nil
+        f.names_len = 0
+        f.names_cap = 0
+        f.entries = nil
+        f.entry_count = 0
+        f.entry_cap = 0
+        f.next_idx = 0
+    end
+
+    function frame_append_entry(f: *WalkFrame, name: *const u8, name_len: u64, dtype: u8): i32
+        local need_names: u64 = f.names_len + name_len + 1
+        if need_names > f.names_cap then
+            local new_cap: u64 = INITIAL_NAME_CAP
+            if f.names_cap > 0 then
+                new_cap = f.names_cap * 2
+            end
+            while new_cap < need_names do
+                new_cap = new_cap * 2
+            end
+            local raw: *u8 = io.alloc_anon(new_cap)
+            if raw == nil then return format.STATUS_NO_MEMORY end
+            if f.names_buf ~= nil and f.names_len > 0 then
+                crypto.copy_bytes(raw, f.names_buf as *const u8, f.names_len)
+                io.free_anon(f.names_buf, f.names_cap)
+            end
+            f.names_buf = raw
+            f.names_cap = new_cap
+        end
+
+        if f.entry_count == f.entry_cap then
+            local new_ecap: u64 = INITIAL_LIST_CAP
+            if f.entry_cap > 0 then
+                new_ecap = f.entry_cap * 2
+            end
+            local eraw: *u8 = io.alloc_anon(new_ecap * (sizeof(DirEntrySpan) as u64))
+            if eraw == nil then return format.STATUS_NO_MEMORY end
+            if f.entries ~= nil and f.entry_count > 0 then
+                crypto.copy_bytes(eraw, f.entries as *const u8, f.entry_count * (sizeof(DirEntrySpan) as u64))
+                io.free_anon(f.entries as *u8, f.entry_cap * (sizeof(DirEntrySpan) as u64))
+            end
+            f.entries = eraw as *DirEntrySpan
+            f.entry_cap = new_ecap
+        end
+
+        local off: u64 = f.names_len
+        crypto.copy_bytes(&f.names_buf[off], name, name_len)
+        f.names_buf[off + name_len] = 0
+        f.names_len += name_len + 1
+
+        local idx: u64 = f.entry_count
+        f.entries[idx].name_off = off
+        f.entries[idx].name_len = name_len
+        f.entries[idx].d_type = dtype
+        f.entries[idx].pad0 = 0
+        f.entries[idx].pad1 = 0
+        f.entries[idx].pad2 = 0
+        f.entry_count += 1
+        return format.STATUS_OK
+    end
+
+    function sort_frame_entries(f: *WalkFrame)
+        local i: u64 = 1
+        while i < f.entry_count do
+            local key: DirEntrySpan
+            crypto.copy_bytes(&key as *u8, &f.entries[i] as *const u8, sizeof(DirEntrySpan) as u64)
+            local key_ptr: *const u8 = &f.names_buf[key.name_off]
+            local j: u64 = i
+            while j > 0 do
+                local prev: *const DirEntrySpan = &f.entries[j - 1]
+                local prev_ptr: *const u8 = &f.names_buf[prev.name_off]
+                if bytes_cmp(prev_ptr, prev.name_len, key_ptr, key.name_len) <= 0 then
+                    break
+                end
+                crypto.copy_bytes(&f.entries[j] as *u8, prev as *const u8, sizeof(DirEntrySpan) as u64)
+                j -= 1
+            end
+            crypto.copy_bytes(&f.entries[j] as *u8, &key as *const u8, sizeof(DirEntrySpan) as u64)
+            i += 1
+        end
+    end
+
+    function is_dotgit(name: *const u8, nlen: u64): bool
+        return nlen == 4 and name[0] == 46 and name[1] == 103 and name[2] == 105 and name[3] == 116
+    end
+
+    function load_sorted_dir_frame(
+        dir_fd: i64,
+        gfs_dir_id: u64,
+        skip_git: bool,
+        dent_buf: *u8,
+        f: *WalkFrame
+    ): i32
+        crypto.zero_bytes(f as *u8, sizeof(WalkFrame) as u64)
+        f.dir_fd = dir_fd
+        f.gfs_dir_id = gfs_dir_id
+
+        while true do
+            local nread: i64 = io.getdents64(dir_fd, dent_buf, GETDENTS_BUF_BYTES)
+            if nread < 0 then
+                return format.STATUS_IO_ERROR
+            end
+            if nread == 0 then
+                break
+            end
+            local ntot: u64 = nread as u64
+            local bpos: u64 = 0
+            while bpos < ntot do
+                if bpos + 19 > ntot then
+                    return format.STATUS_IO_ERROR
+                end
+                local reclen: u64 = (dent_buf[bpos + 16] as u64) | ((dent_buf[bpos + 17] as u64) << 8)
+                if reclen < 20 or bpos + reclen > ntot then
+                    return format.STATUS_IO_ERROR
+                end
+                local dtype: u8 = dent_buf[bpos + 18]
+                local dname: *const u8 = &dent_buf[bpos + 19]
+                local nlen: u64 = cstr_len(dname)
+                bpos += reclen
+
+                if is_dot_or_dotdot(dname, nlen) then
+                    continue
+                end
+                if skip_git and is_dotgit(dname, nlen) then
+                    continue
+                end
+                local ap_st: i32 = frame_append_entry(f, dname, nlen, dtype)
+                if ap_st ~= format.STATUS_OK then
+                    return ap_st
+                end
+            end
+        end
+
+        sort_frame_entries(f)
+        return format.STATUS_OK
+    end
+
+    function walk_and_seed_directory(
+        pack: *PackContext,
+        root_dir_fd: i64,
+        root_gfs_dir_id: u64,
+        immutable: bool,
+        skip_git: bool
+    ): i32
+        local dent_buf: *u8 = io.alloc_anon(GETDENTS_BUF_BYTES)
+        if dent_buf == nil then
+            io.close_fd(root_dir_fd)
+            return format.STATUS_NO_MEMORY
+        end
+
+        local stack_bytes: u64 = MAX_WALK_DEPTH * (sizeof(WalkFrame) as u64)
+        local stack_raw: *u8 = io.alloc_anon(stack_bytes)
+        if stack_raw == nil then
+            io.free_anon(dent_buf, GETDENTS_BUF_BYTES)
+            io.close_fd(root_dir_fd)
+            return format.STATUS_NO_MEMORY
+        end
+        local stack: *WalkFrame = stack_raw as *WalkFrame
+        local depth: u64 = 0
+
+        local init_st: i32 = load_sorted_dir_frame(root_dir_fd, root_gfs_dir_id, skip_git, dent_buf, &stack[0])
+        if init_st ~= format.STATUS_OK then
+            frame_free(&stack[0])
+            io.free_anon(stack_raw, stack_bytes)
+            io.free_anon(dent_buf, GETDENTS_BUF_BYTES)
+            return init_st
+        end
+        depth = 1
+
+        local status: i32 = format.STATUS_OK
+        while depth > 0 and status == format.STATUS_OK do
+            local top: *WalkFrame = &stack[depth - 1]
+            if top.next_idx >= top.entry_count then
+                frame_free(top)
+                depth -= 1
+                continue
+            end
+
+            local ent: *const DirEntrySpan = &top.entries[top.next_idx]
+            top.next_idx += 1
+            local ename: *const u8 = &top.names_buf[ent.name_off]
+            local elen: u64 = ent.name_len
+            local dtype: u8 = ent.d_type
+
+            if dtype == (io.DT_LNK as u8) then
+                out_cstr(2, "gfs-tool: symlink rejected during directory seed: ")
+                out_bytes(2, ename, elen)
+                out_cstr(2, "\n")
+                status = format.STATUS_INVALID
+                break
+            end
+
+            local is_dir: bool = false
+            local child_fd: i64 = -1
+            local child_file_size: u64 = 0
+
+            if dtype == (io.DT_DIR as u8) then
+                child_fd = io.open_dir_at(top.dir_fd, ename, 1) // O_DIRECTORY | O_NOFOLLOW
+                if child_fd < 0 then
+                    out_cstr(2, "gfs-tool: failed to open subdirectory (symlink/escape rejected): ")
+                    out_bytes(2, ename, elen)
+                    out_cstr(2, "\n")
+                    status = format.STATUS_IO_ERROR
+                    break
+                end
+                is_dir = true
+            elseif dtype == (io.DT_REG as u8) then
+                child_fd = io.open_file_ro(top.dir_fd, ename, 1, &child_file_size) // O_NOFOLLOW + S_IFREG
+                if child_fd < 0 then
+                    out_cstr(2, "gfs-tool: failed to open regular file (symlink/special rejected): ")
+                    out_bytes(2, ename, elen)
+                    out_cstr(2, "\n")
+                    status = format.STATUS_IO_ERROR
+                    break
+                end
+                is_dir = false
+            elseif dtype == (io.DT_UNKNOWN as u8) then
+                child_fd = io.open_dir_at(top.dir_fd, ename, 1)
+                if child_fd >= 0 then
+                    is_dir = true
+                elseif child_fd == io.ERR_ENOTDIR then
+                    child_fd = io.open_file_ro(top.dir_fd, ename, 1, &child_file_size)
+                    if child_fd < 0 then
+                        out_cstr(2, "gfs-tool: rejected non-regular/symlink entry: ")
+                        out_bytes(2, ename, elen)
+                        out_cstr(2, "\n")
+                        status = format.STATUS_INVALID
+                        break
+                    end
+                    is_dir = false
+                else
+                    out_cstr(2, "gfs-tool: rejected symlink or inaccessible entry: ")
+                    out_bytes(2, ename, elen)
+                    out_cstr(2, "\n")
+                    status = format.STATUS_INVALID
+                    break
+                end
+            else
+                out_cstr(2, "gfs-tool: unsupported non-regular entry: ")
+                out_bytes(2, ename, elen)
+                out_cstr(2, "\n")
+                status = format.STATUS_INVALID
+                break
+            end
+
+            if is_dir then
+                if depth >= MAX_WALK_DEPTH then
+                    io.close_fd(child_fd)
+                    out_cstr(2, "gfs-tool: directory walk exceeded max depth\n")
+                    status = format.STATUS_OUT_OF_RANGE
+                    break
+                end
+
+                local child_gfs_id: u64 = 0
+                local existing_kind: u16 = 0
+                local lk_st: i32 = volume.lookup_child(pack.vol, top.gfs_dir_id, ename, elen, &child_gfs_id, &existing_kind)
+                if lk_st == format.STATUS_OK then
+                    if existing_kind ~= format.OBJECT_KIND_DIRECTORY then
+                        io.close_fd(child_fd)
+                        status = format.STATUS_EXISTS
+                        break
+                    end
+                elseif lk_st == format.STATUS_NOT_FOUND then
+                    local cr_st: i32 = volume.create_directory(pack.vol, top.gfs_dir_id, ename, elen, &child_gfs_id)
+                    if cr_st ~= format.STATUS_OK then
+                        io.close_fd(child_fd)
+                        status = cr_st
+                        break
+                    end
+                else
+                    io.close_fd(child_fd)
+                    status = lk_st
+                    break
+                end
+
+                if immutable then
+                    local im_st: i32 = id_list_push(pack.imm_list, child_gfs_id)
+                    if im_st ~= format.STATUS_OK then
+                        io.close_fd(child_fd)
+                        status = im_st
+                        break
+                    end
+                end
+
+                local ld_st: i32 = load_sorted_dir_frame(child_fd, child_gfs_id, skip_git, dent_buf, &stack[depth])
+                if ld_st ~= format.STATUS_OK then
+                    frame_free(&stack[depth])
+                    status = ld_st
+                    break
+                end
+                depth += 1
+            else
+                local file_id: u64 = 0
+                local cr_st: i32 = volume.create_file(pack.vol, top.gfs_dir_id, ename, elen, &file_id)
+                if cr_st ~= format.STATUS_OK then
+                    io.close_fd(child_fd)
+                    status = cr_st
+                    break
+                end
+                local wr_st: i32 = stream_fd_to_file(pack.vol, file_id, child_fd, child_file_size, pack.io_buf, pack.io_cap)
+                io.close_fd(child_fd)
+                if wr_st ~= format.STATUS_OK then
+                    status = wr_st
+                    break
+                end
+                if immutable then
+                    local im_st: i32 = id_list_push(pack.imm_list, file_id)
+                    if im_st ~= format.STATUS_OK then
+                        status = im_st
+                        break
+                    end
+                end
+            end
+        end
+
+        while depth > 0 do
+            depth -= 1
+            frame_free(&stack[depth])
+        end
+        io.free_anon(stack_raw, stack_bytes)
+        io.free_anon(dent_buf, GETDENTS_BUF_BYTES)
+        return status
+    end
+
+    function seed_dir_from_host(
+        pack: *PackContext,
+        dst_ptr: *const u8,
+        dst_len: u64,
+        host_dir: *const u8,
+        immutable: bool
+    ): i32
+        local root_fd: i64 = io.open_dir_at(io.AT_FDCWD, host_dir, 0)
+        if root_fd < 0 then
+            out_cstr(2, "gfs-tool: cannot open host directory: ")
+            out_cstr(2, host_dir)
+            out_cstr(2, "\n")
+            return format.STATUS_IO_ERROR
+        end
+
+        local dst_dir_id: u64 = 0
+        local dr_st: i32 = ensure_directory_path(pack.vol, dst_ptr, dst_len, &dst_dir_id)
+        if dr_st ~= format.STATUS_OK then
+            io.close_fd(root_fd)
+            return dr_st
+        end
+
+        if immutable then
+            local im_st: i32 = id_list_push(pack.imm_list, dst_dir_id)
+            if im_st ~= format.STATUS_OK then
+                io.close_fd(root_fd)
+                return im_st
+            end
+        end
+
+        return walk_and_seed_directory(pack, root_fd, dst_dir_id, immutable, true)
+    end
+
+    // ========================================================================
+    // Subcommand: pack
+    // ========================================================================
+
+    function cmd_pack(argc: u64, argv: *const *const u8): u64
+        if argc < 3 then
+            out_cstr(2, "Usage: gfs-tool pack <out.img> [source_dir] --size <N>M [--label <str>] [--ro-dir <d>...] [--mkdir <d>...] [--seed <dst=src>...] [--seed-ro <dst=src>...] [--seed-dir <dst=src_dir>...] [--seed-dir-ro <dst=src_dir>...]\n")
+            return 2
+        end
+
+        local out_path: *const u8 = argv[2]
+        local source_dir: *const u8 = nil
+        local size_bytes: u64 = 0
+        local has_size: bool = false
+        local block_bytes: u32 = volume.DEFAULT_BLOCK_BYTES
+        local page_bytes: u32 = volume.DEFAULT_METADATA_PAGE_BYTES
+        local label_ptr: *const u8 = nil
+        local has_any_content: bool = false
+
+        // Pass 0: Validate CLI syntax and extract scalar options
+        local ai: u64 = 3
+        if ai < argc and not is_flag_arg(argv[ai]) then
+            source_dir = argv[ai]
+            has_any_content = true
+            ai += 1
+        end
+        local opts_start: u64 = ai
+
+        while ai < argc do
+            local arg: *const u8 = argv[ai]
+            if cstr_eq(arg, "--size") then
+                if ai + 1 >= argc then
+                    out_cstr(2, "gfs-tool: --size requires a value\n")
+                    return 2
+                end
+                local parsed, ok = parse_byte_size(argv[ai + 1])
+                if not ok or parsed == 0 then
+                    out_cstr(2, "gfs-tool: invalid --size value: ")
+                    out_cstr(2, argv[ai + 1])
+                    out_cstr(2, "\n")
+                    return 2
+                end
+                size_bytes = parsed
+                has_size = true
+                ai += 2
+            elseif cstr_eq(arg, "--label") then
+                if ai + 1 >= argc then
+                    out_cstr(2, "gfs-tool: --label requires a value\n")
+                    return 2
+                end
+                label_ptr = argv[ai + 1]
+                ai += 2
+            elseif cstr_eq(arg, "--block-bytes") then
+                if ai + 1 >= argc then
+                    out_cstr(2, "gfs-tool: --block-bytes requires a value\n")
+                    return 2
+                end
+                local v, ok = parse_u64_cstr(argv[ai + 1])
+                if not ok or v < 4096 or v > 65536 or not format.is_power_of_two_u32(v as u32) then
+                    out_cstr(2, "gfs-tool: invalid --block-bytes\n")
+                    return 2
+                end
+                block_bytes = v as u32
+                ai += 2
+            elseif cstr_eq(arg, "--page-bytes") then
+                if ai + 1 >= argc then
+                    out_cstr(2, "gfs-tool: --page-bytes requires a value\n")
+                    return 2
+                end
+                local v, ok = parse_u64_cstr(argv[ai + 1])
+                if not ok or v < 4096 or v > 131072 or not format.is_power_of_two_u32(v as u32) then
+                    out_cstr(2, "gfs-tool: invalid --page-bytes\n")
+                    return 2
+                end
+                page_bytes = v as u32
+                ai += 2
+            elseif cstr_eq(arg, "--ro-dir") or cstr_eq(arg, "--immutable") then
+                ai += 1
+                local nvals: u64 = 0
+                while ai < argc and not is_flag_arg(argv[ai]) do
+                    nvals += 1
+                    ai += 1
+                end
+                if nvals == 0 then
+                    out_cstr(2, "gfs-tool: ")
+                    out_cstr(2, arg)
+                    out_cstr(2, " requires at least one argument\n")
+                    return 2
+                end
+            elseif cstr_eq(arg, "--mkdir") or cstr_eq(arg, "--seed") or cstr_eq(arg, "--seed-ro") or cstr_eq(arg, "--seed-dir") or cstr_eq(arg, "--seed-dir-ro") then
+                ai += 1
+                local nvals: u64 = 0
+                while ai < argc and not is_flag_arg(argv[ai]) do
+                    has_any_content = true
+                    nvals += 1
+                    ai += 1
+                end
+                if nvals == 0 then
+                    out_cstr(2, "gfs-tool: ")
+                    out_cstr(2, arg)
+                    out_cstr(2, " requires at least one argument\n")
+                    return 2
+                end
+            else
+                out_cstr(2, "gfs-tool: unknown argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 2
+            end
+        end
+
+        if not has_size then
+            out_cstr(2, "gfs-tool: pack requires --size <N>M\n")
+            return 2
+        end
+        if not has_any_content then
+            out_cstr(2, "gfs-tool: pack requires source_dir or at least one of --mkdir/--seed/--seed-ro/--seed-dir/--seed-dir-ro\n")
+            return 2
+        end
+        if page_bytes < block_bytes then
+            out_cstr(2, "gfs-tool: --page-bytes must be >= --block-bytes\n")
+            return 2
+        end
+        local blk_mask: u64 = (block_bytes as u64) - 1
+        if (size_bytes & blk_mask) ~= 0 then
+            out_cstr(2, "gfs-tool: --size must be a multiple of block size\n")
+            return 2
+        end
+        local blk_shift: u32 = format.log2_power_of_two_u32(block_bytes)
+        local total_blocks: u64 = size_bytes >> (blk_shift as u64)
+        if total_blocks < 16 then
+            out_cstr(2, "gfs-tool: volume too small\n")
+            return 2
+        end
+
+        // Create parent directories & open image file
+        ensure_host_parent_dirs(out_path)
+        local img_fd: i64 = io.open_image_create(out_path, size_bytes)
+        if img_fd < 0 then
+            out_cstr(2, "gfs-tool: failed to create output image: ")
+            out_cstr(2, out_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        // Allocate VolumeState + 1 MiB streaming buffer on heap (keeps stack tiny!)
+        local vol_raw: *u8 = io.alloc_anon(sizeof(volume.VolumeState) as u64)
+        local io_buf: *u8 = io.alloc_anon(IO_CHUNK_BYTES)
+        if vol_raw == nil or io_buf == nil then
+            if vol_raw ~= nil then io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64) end
+            if io_buf ~= nil then io.free_anon(io_buf, IO_CHUNK_BYTES) end
+            io.close_fd(img_fd)
+            io.unlink_path(out_path)
+            out_cstr(2, "gfs-tool: out of memory\n")
+            return 1
+        end
+        local vol: *volume.VolumeState = vol_raw as *volume.VolumeState
+
+        local disk: io.HostFileDiskState
+        crypto.zero_bytes(&disk as *u8, sizeof(io.HostFileDiskState) as u64)
+        disk.fd = img_fd
+        disk.total_blocks = total_blocks
+        disk.block_bytes = block_bytes as u64
+        disk.read_only = 0
+
+        local backend: storage_io.StorageBackend
+        io.bind_file_backend(&disk, &backend)
+
+        // Format fresh GFS v1 volume using real volume.format_volume
+        local fopts: volume.FormatOptions
+        crypto.zero_bytes(&fopts as *u8, sizeof(volume.FormatOptions) as u64)
+        fopts.total_blocks = total_blocks
+        fopts.block_bytes = block_bytes
+        fopts.metadata_page_bytes = page_bytes
+        local rand_buf: [24]u8
+        if io.get_random_bytes(&rand_buf[0], 24) == 24 then
+            crypto.copy_bytes(&fopts.volume_identifier[0], &rand_buf[0], 16)
+            fopts.volume_identifier[6] = (fopts.volume_identifier[6] & 0x0F) | 0x40
+            fopts.volume_identifier[8] = (fopts.volume_identifier[8] & 0x3F) | 0x80
+            crypto.copy_bytes(&fopts.directory_hash_salt as *u8, &rand_buf[16], 8)
+        end
+        if label_ptr ~= nil then
+            fopts.label = label_ptr
+            fopts.label_bytes = cstr_len(label_ptr)
+        end
+
+        local status: i32 = volume.format_volume(vol, &backend, &fopts)
+        local imm_list: IdList
+        id_list_init(&imm_list)
+        local pack: PackContext
+        pack.vol = vol
+        pack.imm_list = &imm_list
+        pack.io_buf = io_buf
+        pack.io_cap = IO_CHUNK_BYTES
+
+        // Pass 1: optional source_dir into volume root
+        if status == format.STATUS_OK and source_dir ~= nil then
+            local src_fd: i64 = io.open_dir_at(io.AT_FDCWD, source_dir, 0)
+            if src_fd < 0 then
+                out_cstr(2, "gfs-tool: cannot open source directory: ")
+                out_cstr(2, source_dir)
+                out_cstr(2, "\n")
+                status = format.STATUS_IO_ERROR
+            else
+                status = walk_and_seed_directory(&pack, src_fd, format.ROOT_DIRECTORY_ID, false, false)
+            end
+        end
+
+        // Pass 2: --mkdir
+        if status == format.STATUS_OK then
+            ai = opts_start
+            while ai < argc and status == format.STATUS_OK do
+                local arg: *const u8 = argv[ai]
+                if cstr_eq(arg, "--mkdir") then
+                    ai += 1
+                    while ai < argc and not is_flag_arg(argv[ai]) do
+                        local dir_id: u64 = 0
+                        status = ensure_directory_path(vol, argv[ai], cstr_len(argv[ai]), &dir_id)
+                        if status ~= format.STATUS_OK then break end
+                        ai += 1
+                    end
+                elseif cstr_eq(arg, "--size") or cstr_eq(arg, "--label") or cstr_eq(arg, "--block-bytes") or cstr_eq(arg, "--page-bytes") then
+                    ai += 2
+                else
+                    ai += 1
+                end
+            end
+        end
+
+        // Pass 3: --seed-dir
+        if status == format.STATUS_OK then
+            ai = opts_start
+            while ai < argc and status == format.STATUS_OK do
+                local arg: *const u8 = argv[ai]
+                if cstr_eq(arg, "--seed-dir") then
+                    ai += 1
+                    while ai < argc and not is_flag_arg(argv[ai]) do
+                        local spec: *const u8 = argv[ai]
+                        local eq_pos, ok = split_eq_spec(spec)
+                        if not ok then
+                            out_cstr(2, "gfs-tool: invalid --seed-dir spec (expected DST=SRC): ")
+                            out_cstr(2, spec)
+                            out_cstr(2, "\n")
+                            status = format.STATUS_INVALID
+                            break
+                        end
+                        status = seed_dir_from_host(&pack, spec, eq_pos, &spec[eq_pos + 1], false)
+                        if status ~= format.STATUS_OK then break end
+                        ai += 1
+                    end
+                elseif cstr_eq(arg, "--size") or cstr_eq(arg, "--label") or cstr_eq(arg, "--block-bytes") or cstr_eq(arg, "--page-bytes") then
+                    ai += 2
+                else
+                    ai += 1
+                end
+            end
+        end
+
+        // Pass 4: --seed-dir-ro
+        if status == format.STATUS_OK then
+            ai = opts_start
+            while ai < argc and status == format.STATUS_OK do
+                local arg: *const u8 = argv[ai]
+                if cstr_eq(arg, "--seed-dir-ro") then
+                    ai += 1
+                    while ai < argc and not is_flag_arg(argv[ai]) do
+                        local spec: *const u8 = argv[ai]
+                        local eq_pos, ok = split_eq_spec(spec)
+                        if not ok then
+                            out_cstr(2, "gfs-tool: invalid --seed-dir-ro spec (expected DST=SRC): ")
+                            out_cstr(2, spec)
+                            out_cstr(2, "\n")
+                            status = format.STATUS_INVALID
+                            break
+                        end
+                        status = seed_dir_from_host(&pack, spec, eq_pos, &spec[eq_pos + 1], true)
+                        if status ~= format.STATUS_OK then break end
+                        ai += 1
+                    end
+                elseif cstr_eq(arg, "--size") or cstr_eq(arg, "--label") or cstr_eq(arg, "--block-bytes") or cstr_eq(arg, "--page-bytes") then
+                    ai += 2
+                else
+                    ai += 1
+                end
+            end
+        end
+
+        // Pass 5: --seed
+        if status == format.STATUS_OK then
+            ai = opts_start
+            while ai < argc and status == format.STATUS_OK do
+                local arg: *const u8 = argv[ai]
+                if cstr_eq(arg, "--seed") then
+                    ai += 1
+                    while ai < argc and not is_flag_arg(argv[ai]) do
+                        local spec: *const u8 = argv[ai]
+                        local eq_pos, ok = split_eq_spec(spec)
+                        if not ok then
+                            out_cstr(2, "gfs-tool: invalid --seed spec (expected DST=SRC): ")
+                            out_cstr(2, spec)
+                            out_cstr(2, "\n")
+                            status = format.STATUS_INVALID
+                            break
+                        end
+                        status = seed_file_from_host(&pack, spec, eq_pos, &spec[eq_pos + 1], false)
+                        if status ~= format.STATUS_OK then break end
+                        ai += 1
+                    end
+                elseif cstr_eq(arg, "--size") or cstr_eq(arg, "--label") or cstr_eq(arg, "--block-bytes") or cstr_eq(arg, "--page-bytes") then
+                    ai += 2
+                else
+                    ai += 1
+                end
+            end
+        end
+
+        // Pass 6: --seed-ro
+        if status == format.STATUS_OK then
+            ai = opts_start
+            while ai < argc and status == format.STATUS_OK do
+                local arg: *const u8 = argv[ai]
+                if cstr_eq(arg, "--seed-ro") then
+                    ai += 1
+                    while ai < argc and not is_flag_arg(argv[ai]) do
+                        local spec: *const u8 = argv[ai]
+                        local eq_pos, ok = split_eq_spec(spec)
+                        if not ok then
+                            out_cstr(2, "gfs-tool: invalid --seed-ro spec (expected DST=SRC): ")
+                            out_cstr(2, spec)
+                            out_cstr(2, "\n")
+                            status = format.STATUS_INVALID
+                            break
+                        end
+                        status = seed_file_from_host(&pack, spec, eq_pos, &spec[eq_pos + 1], true)
+                        if status ~= format.STATUS_OK then break end
+                        ai += 1
+                    end
+                elseif cstr_eq(arg, "--size") or cstr_eq(arg, "--label") or cstr_eq(arg, "--block-bytes") or cstr_eq(arg, "--page-bytes") then
+                    ai += 2
+                else
+                    ai += 1
+                end
+            end
+        end
+
+        // Pass 7: --ro-dir / --immutable (resolve paths after all dirs/files exist)
+        if status == format.STATUS_OK then
+            ai = opts_start
+            while ai < argc and status == format.STATUS_OK do
+                local arg: *const u8 = argv[ai]
+                if cstr_eq(arg, "--ro-dir") or cstr_eq(arg, "--immutable") then
+                    ai += 1
+                    while ai < argc and not is_flag_arg(argv[ai]) do
+                        local obj_id: u64 = 0
+                        local obj_kind: u16 = 0
+                        status = resolve_volume_path(vol, argv[ai], cstr_len(argv[ai]), &obj_id, &obj_kind)
+                        if status ~= format.STATUS_OK then
+                            out_cstr(2, "gfs-tool: --ro-dir/--immutable path not found: ")
+                            out_cstr(2, argv[ai])
+                            out_cstr(2, "\n")
+                            break
+                        end
+                        status = id_list_push(&imm_list, obj_id)
+                        if status ~= format.STATUS_OK then break end
+                        ai += 1
+                    end
+                elseif cstr_eq(arg, "--size") or cstr_eq(arg, "--label") or cstr_eq(arg, "--block-bytes") or cstr_eq(arg, "--page-bytes") then
+                    ai += 2
+                else
+                    ai += 1
+                end
+            end
+        end
+
+        // Pass 8: Apply OBJECT_FLAG_IMMUTABLE to all marked directories & files
+        if status == format.STATUS_OK then
+            local idx: u64 = 0
+            while idx < imm_list.count do
+                status = volume.set_object_flags(vol, imm_list.items[idx], format.OBJECT_FLAG_IMMUTABLE)
+                if status ~= format.STATUS_OK then
+                    break
+                end
+                idx += 1
+            end
+        end
+
+        id_list_free(&imm_list)
+
+        local final_free_blocks: u64 = 0
+        local final_total_bytes: u64 = size_bytes
+        if status == format.STATUS_OK then
+            status = volume.unmount_volume(vol)
+            final_free_blocks = vol.superblock.free_blocks
+        else
+            volume.discard_volume_state(vol)
+        end
+
+        io.free_anon(io_buf, IO_CHUNK_BYTES)
+        io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+        io.close_fd(img_fd)
+
+        if status ~= format.STATUS_OK then
+            io.unlink_path(out_path)
+            out_cstr(2, "gfs-tool: pack failed for '")
+            out_cstr(2, out_path)
+            out_cstr(2, "': ")
+            out_cstr(2, status_name(status))
+            out_cstr(2, " (")
+            out_i64(2, status as i64)
+            out_cstr(2, ")\n")
+            return 1
+        end
+
+        if source_dir ~= nil then
+            out_cstr(1, "Packed '")
+            out_cstr(1, source_dir)
+            out_cstr(1, "' into GFS v1 image '")
+        else
+            out_cstr(1, "Created seeded GFS v1 image '")
+        end
+        out_cstr(1, out_path)
+        out_cstr(1, "': ")
+        out_human_bytes(1, final_total_bytes)
+        out_cstr(1, " (free=")
+        out_u64(1, final_free_blocks)
+        out_cstr(1, " blocks)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Shared Read-Only Mount Helper for verify / info / ls / cat / stat
+    // ========================================================================
+
+    function probe_file_block_bytes(fd: i64, file_size: u64): u32
+        local sb_raw: [1024]u8
+        local digest: [32]u8
+        local best_gen: u64 = 0
+        local best_blk: u32 = 4096
+        local cand: u32 = 4096
+
+        while cand <= 65536 do
+            local cand64: u64 = cand as u64
+            if cand64 > file_size then
+                break
+            end
+            local slot: u64 = 0
+            while slot < 5 do
+                local off: u64 = 0
+                local valid_off: bool = true
+                if slot < 4 then
+                    off = slot * cand64
+                else
+                    if (file_size & (cand64 - 1)) ~= 0 then
+                        valid_off = false
+                    else
+                        off = file_size - cand64
+                    end
+                end
+                if valid_off and off <= file_size and (file_size - off) >= 1024 then
+                    if io.pread_exact(fd, off, &sb_raw[0], 1024) == 0 then
+                        if format.check_superblock_magic(&sb_raw[0]) then
+                            local sb: *const format.Superblock = &sb_raw[0] as *const format.Superblock
+                            if sb.format_version == format.FORMAT_VERSION_1 and sb.block_bytes == cand and sb.generation > best_gen then
+                                crypto.hash_blake3_256(&sb_raw[0], volume.SUPERBLOCK_DIGEST_OFFSET, &digest[0])
+                                if crypto.bytes_equal_constant_time(&digest[0], &sb.superblock_digest[0], 32) then
+                                    best_gen = sb.generation
+                                    best_blk = cand
+                                end
+                            end
+                        end
+                    end
+                end
+                slot += 1
+            end
+            cand = cand << 1
+        end
+        return best_blk
+    end
+
+    function open_and_mount_ro(
+        img_path: *const u8,
+        out_disk: *io.HostFileDiskState,
+        out_backend: *storage_io.StorageBackend,
+        vol: *volume.VolumeState
+    ): i32
+        local file_size: u64 = 0
+        local fd: i64 = io.open_image_readonly(img_path, &file_size)
+        if fd < 0 then
+            out_cstr(2, "gfs-tool: cannot open image: ")
+            out_cstr(2, img_path)
+            out_cstr(2, "\n")
+            return format.STATUS_IO_ERROR
+        end
+        if file_size < 24576 or (file_size & 4095) ~= 0 then
+            io.close_fd(fd)
+            out_cstr(2, "gfs-tool: invalid image size (must be >= 24 KiB and 4 KiB-aligned)\n")
+            return format.STATUS_INVALID
+        end
+
+        local probed_blk: u32 = probe_file_block_bytes(fd, file_size)
+        local probed_shift: u64 = format.log2_power_of_two_u32(probed_blk) as u64
+        local max_blocks: u64 = file_size >> probed_shift
+
+        crypto.zero_bytes(out_disk as *u8, sizeof(io.HostFileDiskState) as u64)
+        out_disk.fd = fd
+        out_disk.total_blocks = max_blocks
+        out_disk.block_bytes = probed_blk as u64
+        out_disk.read_only = 1
+        io.bind_file_backend(out_disk, out_backend)
+
+        local st: i32 = volume.mount_volume(vol, out_backend, max_blocks, probed_blk)
+        if st ~= format.STATUS_OK then
+            io.close_fd(fd)
+            out_disk.fd = -1
+            return st
+        end
+        vol.read_only = 1
+        local sb_blk: u32 = vol.superblock.block_bytes
+        local sb_shift: u64 = format.log2_power_of_two_u32(sb_blk) as u64
+        local capped_blocks: u64 = file_size >> sb_shift
+        if vol.superblock.total_blocks < capped_blocks then
+            capped_blocks = vol.superblock.total_blocks
+        end
+        out_disk.block_bytes = sb_blk as u64
+        out_disk.total_blocks = capped_blocks
+        return format.STATUS_OK
+    end
+
+    // ========================================================================
+    // Subcommand: verify
+    // ========================================================================
+
+    function cmd_verify(argc: u64, argv: *const *const u8): u64
+        if argc < 3 then
+            out_cstr(2, "Usage: gfs-tool verify <img_path>\n")
+            return 2
+        end
+        local img_path: *const u8 = argv[2]
+        local vol_raw: *u8 = io.alloc_anon(sizeof(volume.VolumeState) as u64)
+        if vol_raw == nil then return 1 end
+        local vol: *volume.VolumeState = vol_raw as *volume.VolumeState
+        local disk: io.HostFileDiskState
+        local backend: storage_io.StorageBackend
+
+        local m_st: i32 = open_and_mount_ro(img_path, &disk, &backend, vol)
+        if m_st ~= format.STATUS_OK then
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "VERIFY FAILED for '")
+            out_cstr(2, img_path)
+            out_cstr(2, "': mount failed (")
+            out_cstr(2, status_name(m_st))
+            out_cstr(2, ")\n")
+            return 1
+        end
+
+        local checked_pages: u64 = 0
+        local checked_objects: u64 = 0
+        local v_st: i32 = volume.verify_volume(vol, &checked_pages, &checked_objects)
+        local gen: u64 = vol.superblock.generation
+        local tot_blk: u64 = vol.superblock.total_blocks
+        local free_blk: u64 = vol.superblock.free_blocks
+
+        volume.unmount_volume(vol)
+        io.close_fd(disk.fd)
+        io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+
+        if v_st ~= format.STATUS_OK then
+            out_cstr(2, "VERIFY FAILED for '")
+            out_cstr(2, img_path)
+            out_cstr(2, "': ")
+            out_cstr(2, status_name(v_st))
+            out_cstr(2, " (")
+            out_i64(2, v_st as i64)
+            out_cstr(2, ")\n")
+            return 1
+        end
+
+        out_cstr(1, "VERIFY OK for '")
+        out_cstr(1, img_path)
+        out_cstr(1, "': ")
+        out_u64(1, checked_objects)
+        out_cstr(1, " objects, ")
+        out_u64(1, checked_pages)
+        out_cstr(1, " metadata pages, generation=")
+        out_u64(1, gen)
+        out_cstr(1, ", free=")
+        out_u64(1, free_blk)
+        out_cstr(1, "/")
+        out_u64(1, tot_blk)
+        out_cstr(1, " blocks\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: info (inspect)
+    // ========================================================================
+
+    function cmd_info(argc: u64, argv: *const *const u8): u64
+        if argc < 3 then
+            out_cstr(2, "Usage: gfs-tool info <img_path>\n")
+            return 2
+        end
+        local img_path: *const u8 = argv[2]
+        local vol_raw: *u8 = io.alloc_anon(sizeof(volume.VolumeState) as u64)
+        if vol_raw == nil then return 1 end
+        local vol: *volume.VolumeState = vol_raw as *volume.VolumeState
+        local disk: io.HostFileDiskState
+        local backend: storage_io.StorageBackend
+
+        local m_st: i32 = open_and_mount_ro(img_path, &disk, &backend, vol)
+        if m_st ~= format.STATUS_OK then
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "gfs-tool: info mount failed: ")
+            out_cstr(2, status_name(m_st))
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        // Read optional volume.label attribute from root directory
+        local label_buf: [256]u8
+        local has_label: bool = false
+        local label_len: u64 = 0
+        local attr_req: volume.AttributeParams
+        crypto.zero_bytes(&attr_req as *u8, sizeof(volume.AttributeParams) as u64)
+        attr_req.name = "volume.label"
+        attr_req.name_bytes = 12
+        attr_req.value_buffer = &label_buf[0]
+        attr_req.value_capacity = 256
+        if volume.get_attribute(vol, format.ROOT_DIRECTORY_ID, &attr_req) == format.STATUS_OK then
+            has_label = true
+            label_len = attr_req.value_bytes
+        end
+
+        local root_rec: format.DirectoryRecord
+        crypto.zero_bytes(&root_rec as *u8, sizeof(format.DirectoryRecord) as u64)
+        local has_root: bool = volume.get_object_record(vol, format.ROOT_DIRECTORY_ID, &root_rec) == format.STATUS_OK
+
+        local blk_bytes: u64 = vol.superblock.block_bytes as u64
+        local total_blk: u64 = vol.superblock.total_blocks
+        local free_blk: u64 = vol.superblock.free_blocks
+        local used_blk: u64 = 0
+        if total_blk >= free_blk then
+            used_blk = total_blk - free_blk
+        end
+
+        out_cstr(1, "GFS v1 Volume Info: ")
+        out_cstr(1, img_path)
+        out_cstr(1, "\n  Label:              ")
+        if has_label and label_len > 0 then
+            out_bytes(1, &label_buf[0], label_len)
+        else
+            out_cstr(1, "(none)")
+        end
+        out_cstr(1, "\n  UUID:               ")
+        out_uuid(1, &vol.superblock.volume_identifier[0])
+        out_cstr(1, "\n  Format Version:     ")
+        out_u64(1, vol.superblock.format_version as u64)
+        out_cstr(1, "\n  Generation:         ")
+        out_u64(1, vol.superblock.generation)
+        out_cstr(1, "\n  Block Size:         ")
+        out_u64(1, blk_bytes)
+        out_cstr(1, " B\n  Metadata Page Size: ")
+        out_u64(1, vol.superblock.metadata_page_bytes as u64)
+        out_cstr(1, " B\n  Total Blocks:       ")
+        out_u64(1, total_blk)
+        out_cstr(1, " (")
+        out_human_bytes(1, total_blk * blk_bytes)
+        out_cstr(1, ")\n  Used Blocks:        ")
+        out_u64(1, used_blk)
+        out_cstr(1, " (")
+        out_human_bytes(1, used_blk * blk_bytes)
+        out_cstr(1, ")\n  Free Blocks:        ")
+        out_u64(1, free_blk)
+        out_cstr(1, " (")
+        out_human_bytes(1, free_blk * blk_bytes)
+        out_cstr(1, ")\n  Root Merkle Hash:   ")
+        out_hex_bytes(1, &vol.root_subvolume.root_tree.digest[0], 32)
+        out_cstr(1, "\n")
+
+        if has_root then
+            local total_objs: u64 = 1 + root_rec.statistics.descendant_files + root_rec.statistics.descendant_directories
+            out_cstr(1, "  Total Objects:      ")
+            out_u64(1, total_objs)
+            out_cstr(1, " (")
+            out_u64(1, root_rec.statistics.descendant_files)
+            out_cstr(1, " files, ")
+            out_u64(1, root_rec.statistics.descendant_directories + 1)
+            out_cstr(1, " directories)\n  Direct Children:    ")
+            out_u64(1, root_rec.statistics.direct_child_count)
+            out_cstr(1, "\n  Logical File Bytes: ")
+            out_human_bytes(1, root_rec.statistics.logical_bytes)
+            out_cstr(1, "\n  Physical Bytes:     ")
+            out_human_bytes(1, root_rec.statistics.physical_bytes)
+            out_cstr(1, "\n")
+        end
+
+        volume.unmount_volume(vol)
+        io.close_fd(disk.fd)
+        io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: ls (list)
+    // ========================================================================
+
+    function cmd_ls(argc: u64, argv: *const *const u8): u64
+        if argc < 3 then
+            out_cstr(2, "Usage: gfs-tool ls <img_path> [dir_path]\n")
+            return 2
+        end
+        local img_path: *const u8 = argv[2]
+        local dir_path: *const u8 = "/"
+        if argc >= 4 then
+            dir_path = argv[3]
+        end
+
+        local vol_raw: *u8 = io.alloc_anon(sizeof(volume.VolumeState) as u64)
+        if vol_raw == nil then return 1 end
+        local vol: *volume.VolumeState = vol_raw as *volume.VolumeState
+        local disk: io.HostFileDiskState
+        local backend: storage_io.StorageBackend
+
+        local m_st: i32 = open_and_mount_ro(img_path, &disk, &backend, vol)
+        if m_st ~= format.STATUS_OK then
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "gfs-tool: ls mount failed: ")
+            out_cstr(2, status_name(m_st))
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local target_id: u64 = 0
+        local target_kind: u16 = 0
+        local r_st: i32 = resolve_volume_path(vol, dir_path, cstr_len(dir_path), &target_id, &target_kind)
+        if r_st ~= format.STATUS_OK or target_kind ~= format.OBJECT_KIND_DIRECTORY then
+            volume.unmount_volume(vol)
+            io.close_fd(disk.fd)
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "gfs-tool: directory not found: ")
+            out_cstr(2, dir_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        // Collect all directory entries, sort lexicographically, and display
+        local names_cap: u64 = INITIAL_NAME_CAP
+        local names_buf: *u8 = io.alloc_anon(names_cap)
+        local names_len: u64 = 0
+        local ent_cap: u64 = INITIAL_LIST_CAP
+        local ent_raw: *u8 = io.alloc_anon(ent_cap * (sizeof(LsEntry) as u64))
+        local ent_count: u64 = 0
+        local name_tmp: *u8 = io.alloc_anon(8192)
+        if names_buf == nil or ent_raw == nil or name_tmp == nil then
+            if names_buf ~= nil then io.free_anon(names_buf, names_cap) end
+            if ent_raw ~= nil then io.free_anon(ent_raw, ent_cap * (sizeof(LsEntry) as u64)) end
+            if name_tmp ~= nil then io.free_anon(name_tmp, 8192) end
+            volume.unmount_volume(vol)
+            io.close_fd(disk.fd)
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            return 1
+        end
+        local entries: *LsEntry = ent_raw as *LsEntry
+
+        local cursor: volume.DirectoryCursor
+        crypto.zero_bytes(&cursor as *u8, sizeof(volume.DirectoryCursor) as u64)
+        local list_err: i32 = format.STATUS_OK
+
+        while true do
+            local info: volume.DirectoryEntryInfo
+            crypto.zero_bytes(&info as *u8, sizeof(volume.DirectoryEntryInfo) as u64)
+            info.name_buffer = name_tmp
+            info.name_capacity = 8192
+            local st: i32 = volume.list_directory_next(vol, target_id, &cursor, &info)
+            if st == format.STATUS_NOT_FOUND then
+                break
+            end
+            if st ~= format.STATUS_OK then
+                list_err = st
+                break
+            end
+
+            local rec: format.DirectoryRecord
+            crypto.zero_bytes(&rec as *u8, sizeof(format.DirectoryRecord) as u64)
+            local g_st: i32 = volume.get_object_record(vol, info.child_object_id, &rec)
+            if g_st ~= format.STATUS_OK then
+                list_err = g_st
+                break
+            end
+
+            local need_n: u64 = names_len + info.name_bytes
+            if need_n > names_cap then
+                local nc: u64 = names_cap * 2
+                while nc < need_n do nc = nc * 2 end
+                local nb: *u8 = io.alloc_anon(nc)
+                if nb == nil then list_err = format.STATUS_NO_MEMORY; break end
+                crypto.copy_bytes(nb, names_buf as *const u8, names_len)
+                io.free_anon(names_buf, names_cap)
+                names_buf = nb
+                names_cap = nc
+            end
+            if ent_count == ent_cap then
+                local nec: u64 = ent_cap * 2
+                local neb: *u8 = io.alloc_anon(nec * (sizeof(LsEntry) as u64))
+                if neb == nil then list_err = format.STATUS_NO_MEMORY; break end
+                crypto.copy_bytes(neb, entries as *const u8, ent_count * (sizeof(LsEntry) as u64))
+                io.free_anon(entries as *u8, ent_cap * (sizeof(LsEntry) as u64))
+                entries = neb as *LsEntry
+                ent_cap = nec
+            end
+
+            crypto.copy_bytes(&names_buf[names_len], name_tmp as *const u8, info.name_bytes)
+            entries[ent_count].name_off = names_len
+            entries[ent_count].name_len = info.name_bytes
+            entries[ent_count].size = rec.object.size_bytes
+            entries[ent_count].kind = info.child_kind
+            entries[ent_count].flags = rec.object.flags
+            entries[ent_count].reserved = 0
+            names_len += info.name_bytes
+            ent_count += 1
+        end
+
+        if list_err == format.STATUS_OK then
+            // Insertion sort lexicographically by name
+            local i: u64 = 1
+            while i < ent_count do
+                local key: LsEntry
+                crypto.copy_bytes(&key as *u8, &entries[i] as *const u8, sizeof(LsEntry) as u64)
+                local kp: *const u8 = &names_buf[key.name_off]
+                local j: u64 = i
+                while j > 0 do
+                    local prev: *const LsEntry = &entries[j - 1]
+                    local pp: *const u8 = &names_buf[prev.name_off]
+                    if bytes_cmp(pp, prev.name_len, kp, key.name_len) <= 0 then
+                        break
+                    end
+                    crypto.copy_bytes(&entries[j] as *u8, prev as *const u8, sizeof(LsEntry) as u64)
+                    j -= 1
+                end
+                crypto.copy_bytes(&entries[j] as *u8, &key as *const u8, sizeof(LsEntry) as u64)
+                i += 1
+            end
+
+            local idx: u64 = 0
+            while idx < ent_count do
+                if entries[idx].kind == format.OBJECT_KIND_DIRECTORY then
+                    out_cstr(1, "dir   ")
+                else
+                    out_cstr(1, "file  ")
+                end
+                out_u64_right(1, entries[idx].size, 12)
+                if (entries[idx].flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+                    out_cstr(1, "  ro  ")
+                else
+                    out_cstr(1, "  rw  ")
+                end
+                out_bytes(1, &names_buf[entries[idx].name_off], entries[idx].name_len)
+                out_cstr(1, "\n")
+                idx += 1
+            end
+        end
+
+        io.free_anon(name_tmp, 8192)
+        io.free_anon(entries as *u8, ent_cap * (sizeof(LsEntry) as u64))
+        io.free_anon(names_buf, names_cap)
+        volume.unmount_volume(vol)
+        io.close_fd(disk.fd)
+        io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+
+        if list_err ~= format.STATUS_OK then
+            out_cstr(2, "gfs-tool: ls failed: ")
+            out_cstr(2, status_name(list_err))
+            out_cstr(2, "\n")
+            return 1
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: cat
+    // ========================================================================
+
+    function cmd_cat(argc: u64, argv: *const *const u8): u64
+        if argc < 4 then
+            out_cstr(2, "Usage: gfs-tool cat <img_path> <file_path>\n")
+            return 2
+        end
+        local img_path: *const u8 = argv[2]
+        local file_path: *const u8 = argv[3]
+
+        local vol_raw: *u8 = io.alloc_anon(sizeof(volume.VolumeState) as u64)
+        local io_buf: *u8 = io.alloc_anon(IO_CHUNK_BYTES)
+        if vol_raw == nil or io_buf == nil then
+            if vol_raw ~= nil then io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64) end
+            if io_buf ~= nil then io.free_anon(io_buf, IO_CHUNK_BYTES) end
+            return 1
+        end
+        local vol: *volume.VolumeState = vol_raw as *volume.VolumeState
+        local disk: io.HostFileDiskState
+        local backend: storage_io.StorageBackend
+
+        local m_st: i32 = open_and_mount_ro(img_path, &disk, &backend, vol)
+        if m_st ~= format.STATUS_OK then
+            io.free_anon(io_buf, IO_CHUNK_BYTES)
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "gfs-tool: cat mount failed: ")
+            out_cstr(2, status_name(m_st))
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local file_id: u64 = 0
+        local file_kind: u16 = 0
+        local r_st: i32 = resolve_volume_path(vol, file_path, cstr_len(file_path), &file_id, &file_kind)
+        if r_st ~= format.STATUS_OK or file_kind ~= format.OBJECT_KIND_FILE then
+            volume.unmount_volume(vol)
+            io.close_fd(disk.fd)
+            io.free_anon(io_buf, IO_CHUNK_BYTES)
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "gfs-tool: file not found: ")
+            out_cstr(2, file_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local rec: format.DirectoryRecord
+        local g_st: i32 = volume.get_object_record(vol, file_id, &rec)
+        local status: i32 = g_st
+        local offset: u64 = 0
+        while status == format.STATUS_OK and offset < rec.object.size_bytes do
+            local to_read: u64 = rec.object.size_bytes - offset
+            if to_read > IO_CHUNK_BYTES then
+                to_read = IO_CHUNK_BYTES
+            end
+            local got: u64 = 0
+            status = volume.read_file(vol, file_id, offset, io_buf, to_read, &got)
+            if status ~= format.STATUS_OK then
+                break
+            end
+            if got == 0 then
+                break
+            end
+            if io.write_fd(1, io_buf as *const u8, got) < 0 then
+                status = format.STATUS_IO_ERROR
+                break
+            end
+            offset += got
+        end
+
+        volume.unmount_volume(vol)
+        io.close_fd(disk.fd)
+        io.free_anon(io_buf, IO_CHUNK_BYTES)
+        io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+
+        if status ~= format.STATUS_OK then
+            out_cstr(2, "gfs-tool: cat failed: ")
+            out_cstr(2, status_name(status))
+            out_cstr(2, "\n")
+            return 1
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: stat
+    // ========================================================================
+
+    function cmd_stat(argc: u64, argv: *const *const u8): u64
+        if argc < 4 then
+            out_cstr(2, "Usage: gfs-tool stat <img_path> <path>\n")
+            return 2
+        end
+        local img_path: *const u8 = argv[2]
+        local obj_path: *const u8 = argv[3]
+
+        local vol_raw: *u8 = io.alloc_anon(sizeof(volume.VolumeState) as u64)
+        if vol_raw == nil then return 1 end
+        local vol: *volume.VolumeState = vol_raw as *volume.VolumeState
+        local disk: io.HostFileDiskState
+        local backend: storage_io.StorageBackend
+
+        local m_st: i32 = open_and_mount_ro(img_path, &disk, &backend, vol)
+        if m_st ~= format.STATUS_OK then
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            return 1
+        end
+
+        local obj_id: u64 = 0
+        local obj_kind: u16 = 0
+        local r_st: i32 = resolve_volume_path(vol, obj_path, cstr_len(obj_path), &obj_id, &obj_kind)
+        if r_st ~= format.STATUS_OK then
+            volume.unmount_volume(vol)
+            io.close_fd(disk.fd)
+            io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+            out_cstr(2, "gfs-tool: path not found: ")
+            out_cstr(2, obj_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local rec: format.DirectoryRecord
+        crypto.zero_bytes(&rec as *u8, sizeof(format.DirectoryRecord) as u64)
+        local g_st: i32 = volume.get_object_record(vol, obj_id, &rec)
+        volume.unmount_volume(vol)
+        io.close_fd(disk.fd)
+        io.free_anon(vol_raw, sizeof(volume.VolumeState) as u64)
+        if g_st ~= format.STATUS_OK then return 1 end
+
+        out_cstr(1, "Path:            ")
+        out_cstr(1, obj_path)
+        out_cstr(1, "\nObject ID:       ")
+        out_u64(1, obj_id)
+        out_cstr(1, "\nParent ID:       ")
+        out_u64(1, rec.object.parent_object_id)
+        out_cstr(1, "\nKind:            ")
+        if rec.object.kind == format.OBJECT_KIND_DIRECTORY then
+            out_cstr(1, "directory")
+        else
+            out_cstr(1, "file")
+        end
+        out_cstr(1, "\nFlags:           ")
+        local any_flag: bool = false
+        if (rec.object.flags & format.OBJECT_FLAG_IMMUTABLE) ~= 0 then
+            out_cstr(1, "immutable")
+            any_flag = true
+        end
+        if (rec.object.flags & format.OBJECT_FLAG_INLINE_DATA) ~= 0 then
+            if any_flag then out_cstr(1, ", ") end
+            out_cstr(1, "inline-data")
+            any_flag = true
+        end
+        if (rec.object.flags & format.OBJECT_FLAG_COMPRESS_LZ4) ~= 0 then
+            if any_flag then out_cstr(1, ", ") end
+            out_cstr(1, "lz4")
+            any_flag = true
+        end
+        if not any_flag then
+            out_cstr(1, "(none)")
+        end
+        out_cstr(1, "\nSize Bytes:      ")
+        out_u64(1, rec.object.size_bytes)
+        out_cstr(1, "\nAllocated Bytes: ")
+        out_u64(1, rec.object.allocated_bytes)
+        out_cstr(1, "\n")
+        return 0
+    end
+
+    // ========================================================================
+    // CLI Entrypoint
+    // ========================================================================
+
+    function print_usage()
+        out_cstr(2, "Usage: gfs-tool <command> [args...]\n")
+        out_cstr(2, "Commands:\n")
+        out_cstr(2, "  pack <out.img> [source_dir] --size <N>M [--label <str>] [--ro-dir <d>...] [--mkdir <d>...]\n")
+        out_cstr(2, "       [--seed <dst=src>...] [--seed-ro <dst=src>...] [--seed-dir <dst=src_dir>...] [--seed-dir-ro <dst=src_dir>...]\n")
+        out_cstr(2, "  verify <img_path>\n")
+        out_cstr(2, "  info <img_path>\n")
+        out_cstr(2, "  ls <img_path> [dir_path]\n")
+        out_cstr(2, "  cat <img_path> <file_path>\n")
+        out_cstr(2, "  stat <img_path> <path>\n")
+    end
+
+    export function run_cli(argc: u64, argv: *const *const u8): u64
+        if argc < 2 then
+            print_usage()
+            return 2
+        end
+        local cmd: *const u8 = argv[1]
+        if cstr_eq(cmd, "pack") then
+            return cmd_pack(argc, argv)
+        elseif cstr_eq(cmd, "verify") or cstr_eq(cmd, "scrub") then
+            return cmd_verify(argc, argv)
+        elseif cstr_eq(cmd, "info") or cstr_eq(cmd, "inspect") then
+            return cmd_info(argc, argv)
+        elseif cstr_eq(cmd, "ls") or cstr_eq(cmd, "list") then
+            return cmd_ls(argc, argv)
+        elseif cstr_eq(cmd, "cat") then
+            return cmd_cat(argc, argv)
+        elseif cstr_eq(cmd, "stat") then
+            return cmd_stat(argc, argv)
+        else
+            out_cstr(2, "gfs-tool: unknown command: ")
+            out_cstr(2, cmd)
+            out_cstr(2, "\n")
+            print_usage()
+            return 2
+        end
+    end
+
+end

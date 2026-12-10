@@ -274,7 +274,7 @@ end
 contract push_scratch_page
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract flush_scratch_pages_to_allocator
@@ -286,7 +286,7 @@ end
 contract free_scratch_page_pool
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function volume_alloc_object_tree_blocks(volume: *VolumeState, block_count: u64, out_block_address: *u64): i32
@@ -342,7 +342,7 @@ end
 contract volume_now_ns
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract check_mounted
@@ -396,13 +396,13 @@ end
 contract id_list_free
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract id_list_push
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract walk_stack_init
@@ -414,13 +414,13 @@ end
 contract walk_stack_free
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract walk_stack_push
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract write_extent_payload
@@ -450,7 +450,7 @@ end
 contract write_superblock_slot
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract compute_subvolume_used_bytes
@@ -537,7 +537,7 @@ end
 contract free_transaction_table
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function discard_volume_state(volume: *VolumeState)
@@ -750,14 +750,14 @@ end
 contract release_transaction
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function begin_transaction(volume: *VolumeState, out_transaction_id: *u64): i32
 contract begin_transaction
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function transaction_touch_object(volume: *VolumeState, transaction_id: u64, object_id: u64): i32
@@ -778,7 +778,7 @@ end
 contract abort_transaction
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function verify_volume(volume: *VolumeState, out_checked_pages: *u64, out_checked_objects: *u64): i32
@@ -3627,10 +3627,10 @@ validate_superblock_candidate:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, l6: u8[32], e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l6: u64, l7: u8[32], e0: u64), align 16
             r_s1 := a0
             r_s2 := a1
-            r_s4 := a2
+            mem64[stack + frame.l2] = a2
             r_s3 := a3
             t0 := r_s1
             a0 := t0
@@ -3739,16 +3739,48 @@ validate_superblock_candidate:
             goto .ret
             end
             t0 := r_s0
-            t0 += 40
-            t0 = mem64[t0]
-            mem64[stack + frame.e0] = t0
-            t0 := r_s0
             t0 += 32
             t0 = mem32[t0]
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 *= t1
-            mem64[stack + frame.l5] = t0
+            a0 := t0
+            invoke format.log2_power_of_two_u32
+            t0 := r0
+            r_s4 := t0
+            movi @t0, 18446744073709551615
+            t1 := r_s4
+            t1 &= 63
+            if t1 >=u 32 then
+                t0 >>= 32
+                t1 -= 32
+            end
+            if t1 >=u 16 then
+                t0 >>= 16
+                t1 -= 16
+            end
+            if t1 >=u 8 then
+                t0 >>= 8
+                t1 -= 8
+            end
+            if t1 >=u 4 then
+                t0 >>= 4
+                t1 -= 4
+            end
+            if t1 >=u 2 then
+                t0 >>= 2
+                t1 -= 2
+            end
+            if t1 >=u 1 then
+                t0 >>= 1
+            end
+            mem64[stack + frame.l6] = t0
+            t0 := r_s0
+            t0 += 40
+            t0 = mem64[t0]
+            t1 = mem64[stack + frame.l6]
+            if t0 >u t1 then
+            movi @t0, 18446744073709551603
+            r0 := t0
+            goto .ret
+            end
             t0 := r_s3
             t1 = 0
             if t0 >u t1 then
@@ -3759,8 +3791,38 @@ validate_superblock_candidate:
             if t0 == 0 then
                 goto .L34
             end
-            t0 = mem64[stack + frame.l5]
-            t1 := r_s3
+            t0 := r_s0
+            t0 += 40
+            t0 = mem64[t0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s3
+            t1 := r_s4
+            t1 &= 63
+            if t1 >=u 32 then
+                t0 >>= 32
+                t1 -= 32
+            end
+            if t1 >=u 16 then
+                t0 >>= 16
+                t1 -= 16
+            end
+            if t1 >=u 8 then
+                t0 >>= 8
+                t1 -= 8
+            end
+            if t1 >=u 4 then
+                t0 >>= 4
+                t1 -= 4
+            end
+            if t1 >=u 2 then
+                t0 >>= 2
+                t1 -= 2
+            end
+            if t1 >=u 1 then
+                t0 >>= 1
+            end
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
             if t0 >u t1 then
                 t0 = 1
             else
@@ -3787,7 +3849,7 @@ validate_superblock_candidate:
             r0 := t0
             goto .ret
             end
-            t0 := r_s4
+            t0 = mem64[stack + frame.l2]
             if t0 ~= 0 then
             t0 := r_s0
             t0 += 24
@@ -3830,14 +3892,14 @@ validate_superblock_candidate:
             a0 := t0
             t0 = 992
             a1 := t0
-            addr_stack @t0, frame.l6
+            addr_stack @t0, frame.l7
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             t0 += t1
             a2 := t0
             invoke crypto.hash_blake3_256
-            addr_stack @t0, frame.l6
+            addr_stack @t0, frame.l7
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]

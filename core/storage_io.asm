@@ -61,12 +61,67 @@ assert BlockAllocationHooks.reserved == 0x18
 // Machine-Checked Contracts & Hydro Signatures
 // ============================================================================
 
+// Callback contracts for indirect StorageBackend / BlockAllocationHooks dispatch.
+contract cb_storage_1
+    callback
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
+contract cb_storage_2
+    callback
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
+contract cb_storage_3
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
+contract cb_storage_3_void
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   none
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
+contract cb_storage_4
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
+contract cb_storage_5
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
 // hydro: function read_blocks(backend: *const StorageBackend, block_address: u64, block_count: u64, destination: *u8): i32
 contract read_blocks
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -74,8 +129,8 @@ end
 contract write_blocks
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -83,8 +138,8 @@ end
 contract flush_media
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -92,8 +147,8 @@ end
 contract discard_blocks
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -101,8 +156,8 @@ end
 contract allocate_memory
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -110,8 +165,8 @@ end
 contract free_memory
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -119,8 +174,8 @@ end
 contract now_nanoseconds
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -128,8 +183,8 @@ end
 contract allocate_extent_blocks
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -137,8 +192,8 @@ end
 contract retire_extent_blocks
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 16
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 272
     stack_net 0
 end
 
@@ -164,7 +219,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_4
             end
             ret
         end
@@ -185,7 +240,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_5
             end
             ret
         end
@@ -206,7 +261,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_1
             end
             ret
         end
@@ -227,7 +282,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_3
             end
             ret
         end
@@ -252,7 +307,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_2
             end
             ret
         end
@@ -274,7 +329,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_3_void
             end
             ret
         end
@@ -295,7 +350,7 @@ region text, align=16
             end
             backend = mem64[backend + StorageBackend.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_1
             end
             ret
         end
@@ -325,7 +380,7 @@ region text, align=16
             end
             allocator = mem64[allocator + BlockAllocationHooks.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_3
             end
             ret
         end
@@ -351,7 +406,7 @@ region text, align=16
             end
             allocator = mem64[allocator + BlockAllocationHooks.context]
             frame save abi.lr, align 16
-                invoke_ind @fn_ptr
+                invoke_ind @fn_ptr // advise:contract cb_storage_3
             end
             ret
         end
